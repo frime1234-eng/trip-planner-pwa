@@ -1,0 +1,77 @@
+// js/schema.js — 앱 전역 상수 · 스키마 버전 · 카테고리/모드 정의
+// (공유 여행 플래너 PWA · Phase 1 MVP · schemaVersion trip-planner-v1.1)
+
+export const APP_VERSION = '1.1.0-phase1';
+export const SCHEMA_VERSION = 'trip-planner-v1.1';
+export const DB_NAME = 'trip_planner_v1';
+export const DB_VERSION = 1;
+
+// 항목별 엔티티 저장소 (IndexedDB object store 이름 = 이 키)
+// meta는 keyPath 'key', 나머지는 keyPath 'id'
+export const ENTITY_STORES = [
+  'meta', 'days', 'stops', 'legs', 'wishlist', 'votes',
+  'vouchers', 'assignments', 'checklist', 'expenses', 'photos', 'history',
+];
+
+// 카테고리 색 (DEV_PLAN v1.1 §4 고정값)
+export const CATS = Object.freeze({
+  stay:     { label: '숙소', color: '#14B8A6', icon: '🏨' },
+  spot:     { label: '관광', color: '#8B5CF6', icon: '📸' },
+  activity: { label: '체험', color: '#7C3AED', icon: '🤿' },
+  food:     { label: '식당', color: '#F43F5E', icon: '🍽️' },
+  move:     { label: '이동', color: '#2563EB', icon: '🚐' },
+  etc:      { label: '기타', color: '#64748B', icon: '📌' },
+});
+export const CAT_ORDER = ['stay', 'spot', 'activity', 'food', 'move', 'etc'];
+
+// 이동수단 — 자동 값은 차량(OSRM)만. 나머지는 직접 입력 또는 미확인.
+export const LEG_MODES = Object.freeze({
+  car:     { label: '차량', icon: '🚗' },
+  taxi:    { label: '택시·Grab', icon: '🚕' },
+  walk:    { label: '도보', icon: '🚶' },
+  shuttle: { label: '셔틀', icon: '🚐' },
+  transit: { label: '대중교통', icon: '🚌' },
+});
+
+export const BOOKING_STATUS = [
+  '미예약',
+  '예약 필요',
+  '예약 진행 중',
+  '예약 완료',
+  '바우처 대조 필요(미확인)',
+  '취소',
+];
+
+export const CURRENCIES = ['KRW', 'IDR', 'USD', 'JPY'];
+export const CURRENCY_SYMBOL = Object.freeze({ KRW: '₩', IDR: 'Rp', USD: '$', JPY: '¥' });
+
+export const DEFAULT_TZS = Object.freeze({ home: 'Asia/Seoul', local: 'Asia/Makassar' });
+
+export const CHECK_GROUPS = ['서류·예약', '짐', '출발 당일'];
+export const EXPENSE_CATS = ['식비', '교통', '숙소', '체험·투어', '쇼핑', '기타'];
+
+export const MEMBER_ROLES = Object.freeze({
+  owner: '소유자',
+  editor: '편집자',
+  viewer: '열람자',
+});
+// Phase 1은 단일 기기이므로 로컬에서 편집 가능한 역할 (Phase 2에서 서버 RLS로 강제)
+export const EDITABLE_ROLES = ['owner', 'editor'];
+
+export const DEFAULT_ROUNDING_RULE = '1원 단위 반올림, 잔액은 결제자 부담';
+
+// Nominatim / OSRM 정책 관련 상수
+export const NOMINATIM_ENDPOINT = 'https://nominatim.openstreetmap.org/search';
+export const OSRM_ENDPOINT = 'https://router.project-osrm.org/route/v1/driving';
+export const NOMINATIM_MIN_INTERVAL_MS = 1000;
+export const OSRM_MIN_INTERVAL_MS = 1000;
+export const SEARCH_LIMITATION_NOTICE =
+  '검색 결과에는 특색·사진·영업시간이 포함되지 않아요. 이름·좌표만 가져오며, 특색 정보는 AI 조사 필드에 따로 적어 주세요.';
+
+// 서비스 워커가 절대 캐시하지 않는 외부 호스트
+export const NO_CACHE_HOSTS = [
+  'tile.openstreetmap.org',
+  'nominatim.openstreetmap.org',
+  'router.project-osrm.org',
+  'unpkg.com',
+];

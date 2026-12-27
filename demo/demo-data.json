@@ -1,0 +1,457 @@
+{
+  "schemaVersion": "trip-planner-v1.1",
+  "tripId": "trip_demo_001",
+  "revision": 1,
+  "updatedAt": "2026-12-28T00:00:00+09:00",
+  "trip": {
+    "title": "가상 데모 여행 (합성 3일)",
+    "startDate": "2027-03-01",
+    "endDate": "2027-03-03",
+    "endDateStatus": "합성 데모",
+    "returnDateStatus": "",
+    "homeTz": "Asia/Seoul",
+    "localTz": "Asia/Makassar",
+    "members": [
+      {
+        "personId": "m1",
+        "label": "가상 멤버 1",
+        "role": "owner"
+      },
+      {
+        "personId": "m2",
+        "label": "가상 멤버 2",
+        "role": "editor"
+      },
+      {
+        "personId": "m3",
+        "label": "가상 멤버 3",
+        "role": "editor"
+      },
+      {
+        "personId": "m4",
+        "label": "가상 멤버 4",
+        "role": "viewer"
+      }
+    ],
+    "currencyRates": [
+      {
+        "cur": "KRW",
+        "toKRW": 1,
+        "asOf": "2026-12-28",
+        "source": "기준"
+      },
+      {
+        "cur": "IDR",
+        "toKRW": 0.088,
+        "asOf": "2026-12-28",
+        "source": "예시값 — 사용 전 수정"
+      },
+      {
+        "cur": "USD",
+        "toKRW": 1450,
+        "asOf": "2026-12-28",
+        "source": "예시값 — 사용 전 수정"
+      },
+      {
+        "cur": "JPY",
+        "toKRW": 9.6,
+        "asOf": "2026-12-28",
+        "source": "예시값 — 사용 전 수정"
+      }
+    ]
+  },
+  "days": [
+    {
+      "id": "d_day_1",
+      "revision": 1,
+      "updatedBy": "seed",
+      "updatedAt": "2026-12-28T00:00:00+09:00",
+      "dayNum": 1,
+      "date": "2027-03-01",
+      "label": "가상 1일차",
+      "adoptedVariantId": "var_1a",
+      "variants": [
+        {
+          "id": "var_1a",
+          "name": "A안"
+        }
+      ]
+    },
+    {
+      "id": "d_day_2",
+      "revision": 1,
+      "updatedBy": "seed",
+      "updatedAt": "2026-12-28T00:00:00+09:00",
+      "dayNum": 2,
+      "date": "2027-03-02",
+      "label": "가상 2일차",
+      "adoptedVariantId": "var_2a",
+      "variants": [
+        {
+          "id": "var_2a",
+          "name": "A안"
+        }
+      ]
+    },
+    {
+      "id": "d_day_3",
+      "revision": 1,
+      "updatedBy": "seed",
+      "updatedAt": "2026-12-28T00:00:00+09:00",
+      "dayNum": 3,
+      "date": "2027-03-03",
+      "label": "",
+      "adoptedVariantId": "var_3a",
+      "variants": [
+        {
+          "id": "var_3a",
+          "name": "A안"
+        }
+      ]
+    }
+  ],
+  "stops": [
+    {
+      "id": "d_s_1_1",
+      "type": "stop",
+      "revision": 1,
+      "updatedBy": "seed",
+      "updatedAt": "2026-12-28T00:00:00+09:00",
+      "dayId": "d_day_1",
+      "variantId": "var_1a",
+      "order": 1,
+      "title": "가상 공항 도착",
+      "cat": "move",
+      "fixed": false,
+      "startTime": "10:00",
+      "durationMin": 40,
+      "bufferMin": 20,
+      "lat": 33.5113,
+      "lng": 126.4928,
+      "address": "가상 제주 공항 터미널 (합성)",
+      "bookingRef": "",
+      "memo": "합성 데모 데이터",
+      "photoIds": [],
+      "vendorContact": "",
+      "whatsappUrl": "",
+      "klookUrl": "",
+      "bookingStatus": "미예약",
+      "aiHighlights": "",
+      "hoursNote": "",
+      "planB": {
+        "title": "",
+        "lat": null,
+        "lng": null,
+        "memo": ""
+      }
+    },
+    {
+      "id": "d_s_1_2",
+      "type": "stop",
+      "revision": 1,
+      "updatedBy": "seed",
+      "updatedAt": "2026-12-28T00:00:00+09:00",
+      "dayId": "d_day_1",
+      "variantId": "var_1a",
+      "order": 2,
+      "title": "가상 숙소 A",
+      "cat": "stay",
+      "fixed": true,
+      "startTime": "14:00",
+      "durationMin": 30,
+      "bufferMin": 15,
+      "lat": 33.4996,
+      "lng": 126.5312,
+      "address": "가상시 가상로 10 (합성 주소)",
+      "bookingRef": "",
+      "memo": "합성 데모 데이터",
+      "photoIds": [],
+      "vendorContact": "",
+      "whatsappUrl": "",
+      "klookUrl": "",
+      "bookingStatus": "예약 완료",
+      "aiHighlights": "",
+      "hoursNote": "",
+      "planB": {
+        "title": "",
+        "lat": null,
+        "lng": null,
+        "memo": ""
+      }
+    },
+    {
+      "id": "d_s_2_1",
+      "type": "stop",
+      "revision": 1,
+      "updatedBy": "seed",
+      "updatedAt": "2026-12-28T00:00:00+09:00",
+      "dayId": "d_day_2",
+      "variantId": "var_2a",
+      "order": 1,
+      "title": "가상 관광지 B",
+      "cat": "spot",
+      "fixed": false,
+      "startTime": "09:30",
+      "durationMin": 90,
+      "bufferMin": 15,
+      "lat": 33.458,
+      "lng": 126.943,
+      "address": "가상군 가상면 1 (합성 주소)",
+      "bookingRef": "",
+      "memo": "",
+      "photoIds": [],
+      "vendorContact": "",
+      "whatsappUrl": "",
+      "klookUrl": "",
+      "bookingStatus": "미예약",
+      "aiHighlights": "가상 하이라이트 (AI 조사 예시)",
+      "hoursNote": "",
+      "planB": {
+        "title": "",
+        "lat": null,
+        "lng": null,
+        "memo": ""
+      }
+    },
+    {
+      "id": "d_s_2_2",
+      "type": "stop",
+      "revision": 1,
+      "updatedBy": "seed",
+      "updatedAt": "2026-12-28T00:00:00+09:00",
+      "dayId": "d_day_2",
+      "variantId": "var_2a",
+      "order": 2,
+      "title": "가상 식당 C",
+      "cat": "food",
+      "fixed": false,
+      "startTime": "12:30",
+      "durationMin": 60,
+      "bufferMin": 10,
+      "lat": 33.489,
+      "lng": 126.91,
+      "address": "가상군 가상읍 2 (합성 주소)",
+      "bookingRef": "",
+      "memo": "",
+      "photoIds": [],
+      "vendorContact": "",
+      "whatsappUrl": "",
+      "klookUrl": "",
+      "bookingStatus": "미예약",
+      "aiHighlights": "가상 대표 메뉴 (AI 조사 예시)",
+      "hoursNote": "",
+      "planB": {
+        "title": "",
+        "lat": null,
+        "lng": null,
+        "memo": ""
+      }
+    },
+    {
+      "id": "d_note_2_1",
+      "type": "note",
+      "revision": 1,
+      "updatedBy": "seed",
+      "updatedAt": "2026-12-28T00:00:00+09:00",
+      "dayId": "d_day_2",
+      "variantId": "var_2a",
+      "order": 3,
+      "text": "합성 메모: 이동시간을 직접 입력해 보세요."
+    },
+    {
+      "id": "d_s_3_1",
+      "type": "stop",
+      "revision": 1,
+      "updatedBy": "seed",
+      "updatedAt": "2026-12-28T00:00:00+09:00",
+      "dayId": "d_day_3",
+      "variantId": "var_3a",
+      "order": 1,
+      "title": "가상 산책 코스 D",
+      "cat": "etc",
+      "fixed": false,
+      "startTime": "10:00",
+      "durationMin": 60,
+      "bufferMin": 10,
+      "lat": 33.5,
+      "lng": 126.54,
+      "address": "가상시 해안로 (합성 주소)",
+      "bookingRef": "",
+      "memo": "",
+      "photoIds": [],
+      "vendorContact": "",
+      "whatsappUrl": "",
+      "klookUrl": "",
+      "bookingStatus": "미예약",
+      "aiHighlights": "",
+      "hoursNote": "",
+      "planB": {
+        "title": "",
+        "lat": null,
+        "lng": null,
+        "memo": ""
+      }
+    }
+  ],
+  "legs": [],
+  "wishlist": [
+    {
+      "id": "d_w_1",
+      "revision": 1,
+      "updatedBy": "seed",
+      "updatedAt": "2026-12-28T00:00:00+09:00",
+      "title": "가상 후보 E",
+      "cat": "activity",
+      "lat": null,
+      "lng": null,
+      "memo": "합성 후보"
+    },
+    {
+      "id": "d_w_2",
+      "revision": 1,
+      "updatedBy": "seed",
+      "updatedAt": "2026-12-28T00:00:00+09:00",
+      "title": "가상 후보 F",
+      "cat": "food",
+      "lat": null,
+      "lng": null,
+      "memo": "합성 후보"
+    }
+  ],
+  "votes": [
+    {
+      "id": "d_w_1__m1",
+      "candidateId": "d_w_1",
+      "personId": "m1",
+      "at": "2026-12-28T00:00:00+09:00",
+      "revision": 1,
+      "updatedBy": "seed",
+      "updatedAt": "2026-12-28T00:00:00+09:00"
+    },
+    {
+      "id": "d_w_1__m2",
+      "candidateId": "d_w_1",
+      "personId": "m2",
+      "at": "2026-12-28T00:00:00+09:00",
+      "revision": 1,
+      "updatedBy": "seed",
+      "updatedAt": "2026-12-28T00:00:00+09:00"
+    }
+  ],
+  "vouchers": [],
+  "assignments": [
+    {
+      "id": "d_a_1",
+      "revision": 1,
+      "updatedBy": "seed",
+      "updatedAt": "2026-12-28T00:00:00+09:00",
+      "role": "총무",
+      "personId": "m1",
+      "detail": "가상 배정"
+    }
+  ],
+  "checklist": [
+    {
+      "id": "d_c_1",
+      "group": "서류·예약",
+      "text": "가상 준비물 1",
+      "done": false,
+      "doneBy": null,
+      "revision": 1,
+      "updatedBy": "seed",
+      "updatedAt": "2026-12-28T00:00:00+09:00"
+    },
+    {
+      "id": "d_c_2",
+      "group": "짐",
+      "text": "가상 준비물 2",
+      "done": true,
+      "doneBy": "m2",
+      "revision": 1,
+      "updatedBy": "seed",
+      "updatedAt": "2026-12-28T00:00:00+09:00"
+    }
+  ],
+  "expenses": [
+    {
+      "id": "d_e_1",
+      "revision": 1,
+      "updatedBy": "seed",
+      "updatedAt": "2026-12-28T00:00:00+09:00",
+      "date": "2027-03-01",
+      "title": "가상 렌터카",
+      "currency": "KRW",
+      "amount": 120000,
+      "payerId": "m1",
+      "category": "교통",
+      "splits": [
+        {
+          "personId": "m1",
+          "share": 1
+        },
+        {
+          "personId": "m2",
+          "share": 1
+        },
+        {
+          "personId": "m3",
+          "share": 1
+        },
+        {
+          "personId": "m4",
+          "share": 1
+        }
+      ],
+      "rateToKRW": 1,
+      "rateAsOf": "2026-12-28",
+      "roundingRule": "1원 단위 반올림, 잔액은 결제자 부담",
+      "settlement": {
+        "prepaid": false,
+        "refunded": false,
+        "transferred": false
+      }
+    },
+    {
+      "id": "d_e_2",
+      "revision": 1,
+      "updatedBy": "seed",
+      "updatedAt": "2026-12-28T00:00:00+09:00",
+      "date": "2027-03-02",
+      "title": "가상 점심",
+      "currency": "IDR",
+      "amount": 450000,
+      "payerId": "m2",
+      "category": "식비",
+      "splits": [
+        {
+          "personId": "m1",
+          "share": 1
+        },
+        {
+          "personId": "m2",
+          "share": 1
+        }
+      ],
+      "rateToKRW": 0.088,
+      "rateAsOf": "2026-12-28",
+      "roundingRule": "1원 단위 반올림, 잔액은 결제자 부담",
+      "settlement": {
+        "prepaid": false,
+        "refunded": false,
+        "transferred": false
+      }
+    }
+  ],
+  "photos": [],
+  "auditLog": [
+    {
+      "id": "chg_demo_seed",
+      "entityType": "trip",
+      "entityId": "trip_demo_001",
+      "change": "seed",
+      "by": "seed",
+      "at": "2026-12-28T00:00:00+09:00",
+      "summary": "가상 데모 데이터 생성"
+    }
+  ]
+}

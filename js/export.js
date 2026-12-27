@@ -1,0 +1,320 @@
+// js/export.js — 일정표 PDF·인쇄(오프라인 안전) · .ics(채택안만) · 가계부 CSV · 다운로드 도우미
+//
+// 인쇄 원칙 (DEV_PLAN v1.1 §10.1)
+//  · 보기: 전체 / 현재 일차 / 동행자용
+//  · 예약번호·개인 메모·바우처는 기본 제외 (동행자용은 항상 제외)
+//  · 긴 한글 주소 줄바꿈, 현지 시각(WITA) 표시, 갱신 시각·버전 기재
+//  · A/B 대안 중 채택안만 출력
+//  · 지도 타일이 실패해도 인쇄 가능 (지도 이미지 없이 텍스트만 사용)
+
+import { SCHEMA_VERSION, CATS, LEG_MODES } from './schema.js';
+import {
+  computeItinerary, formatDateKo, formatMonthDay, formatTimeWithDay, formatDuration,
+  formatDistance, formatDateTimeInTz, nowInTz, tzAbbr, addDays,
+} from './time.js';
+import { computeSettlement } from './store.js';
+
+export const escHtml = (s) => String(s == null ? '' : s)
+  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+
+const nl2br = (s) => escHtml(s).replace(/\r?\n/g, '<br>');
+
+export function safeFilename(s) {
+  return String(s || 'trip').replace(/[\\/:*?"<>|\s]+/g, '_').slice(0, 60) || 'trip';
+}
+
+// ---------- 다운로드 도우미 ----------
+
+export function downloadFile(filename, content, mime = 'application/json;charset=utf-8') {
+  const blob = content instanceof Blob ? content : new Blob([content], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  a.rel = 'noopener';
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => { try { URL.revokeObjectURL(url); } catch (e) { /* ignore */ } }, 4000);
+}
+
+export async function copyText(text) {
+  try {
+    if (typeof navigator !== 'undefined' && navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+      return true;
+    }
+  } catch (e) { /* fallthrough */ }
+  try {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.setAttribute('readonly', '');
+    ta.style.position = 'fixed';
+    ta.style.opacity = '0';
+    document.body.appendChild(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    return ok;
+  } catch (e) {
+    return false;
+  }
+}
+
+// ---------- 일정표 인쇄 HTML ----------
+
+export function collectPrintModel(store, { mode = 'all', dayId = null, includeMemos = false, includeBookingRef = false } = {}) {
+  const trip = store.getTrip();
+  const companion = mode === 'companion';
+  const memoOn = companion ? false : !!includeMemos;
+  const refOn = companion ? false : !!includeBookingRef;
+  let days = store.getDays();
+  if (mode === 'day') days = days.filter((d) => d.id === dayId);
+  const sections = [];
+  for (const day of days) {
+    const variant = day.variants.find((v) => v.id === day.adoptedVariantId) || day.variants[0];
+    const items = variant ? store.getVariantItems(day.id, variant.id) : [];
+    const stops = items.filter((x) => x.type !== 'note');
+    const notes = items.filter((x) => x.type === 'note');
+    const rows = computeItinerary(stops, store.legLookup());
+    if (companion && rows.length === 0) continue;
+    sections.push({
+      day, variant, rows, notes,
+    });
+  }
+  return { trip, companion, memoOn, refOn, sections, mode, generatedAt: new Date() };
+}
+
+export function buildPrintHTML(store, opts = {}) {
+  const model = collectPrintModel(store, opts);
+  const { trip, companion, memoOn, refOn, sections } = model;
+  const localTz = trip.localTz || 'Asia/Makassar';
+  const homeTz = trip.homeTz || 'Asia/Seoul';
+  const localAbbr = tzAbbr(localTz);
+  const genLocal = nowInTz(localTz, model.generatedAt);
+  const genHome = nowInTz(homeTz, model.generatedAt);
+  const updatedText = formatDateTimeInTz(trip.updatedAt, localTz, true);
+  const scopeLabel = opts.mode === 'day' ? '현재 일차' : companion ? '동행자용' : '전체';
+
+  const parts = [];
+  parts.push('<article class="print-doc">');
+  parts.push(`<header class="print-head">
+    <div class="print-kicker">공유 여행 플래너 · 일정표 · ${escHtml(scopeLabel)}${companion ? ' · 예약번호·개인 메모 제외' : ''}</div>
+    <h1 class="print-title">${escHtml(trip.title || '여행')}</h1>
+    <div class="print-meta">${escHtml(trip.startDate || '')} ~ ${escHtml(trip.endDate || '')} · 현지 ${escHtml(localAbbr)}(${escHtml(localTz)}) / 한국 ${escHtml(tzAbbr(homeTz))}(${escHtml(homeTz)})</div>
+    ${trip.endDateStatus ? `<div class="print-meta print-warn">귀국일: ${escHtml(trip.endDateStatus)}</div>` : ''}
+    <div class="print-meta">일정 갱신 ${escHtml(updatedText)} · 데이터 버전 ${escHtml(SCHEMA_VERSION)} · 출력 ${escHtml(genLocal.date + ' ' + genLocal.time)} ${escHtml(localAbbr)} (한국 ${escHtml(genHome.date + ' ' + genHome.time)} KST) · 채택안만 출력</div>
+  </header>`);
+
+  if (!sections.length) {
+    parts.push('<p class="print-empty">출력할 일정이 없습니다.</p>');
+  }
+
+  for (const sec of sections) {
+    const { day, variant, rows, notes } = sec;
+    parts.push('<section class="print-day">');
+    parts.push(`<h2 class="print-day-title">Day ${escHtml(day.dayNum)} · ${escHtml(formatDateKo(day.date))}${day.label ? ` · ${escHtml(day.label)}` : ''}</h2>`);
+    if (!rows.length && !notes.length) {
+      parts.push('<p class="print-empty">미입력</p>');
+    }
+    if (rows.length) {
+      parts.push('<ol class="print-stops">');
+      for (const r of rows) {
+        const s = r.stop;
+        const cat = CATS[s.cat] || CATS.etc;
+        const modeInfo = LEG_MODES[r.leg?.mode || 'car'] || LEG_MODES.car;
+        const startP = r.plannedStartMin != null ? formatTimeWithDay(r.plannedStartMin) : null;
+        const arriveP = r.arriveMin != null ? formatTimeWithDay(r.arriveMin) : null;
+        const travelText = r.index === 0 ? '' : r.travelUnknown ? '이동시간 미확인' : (r.travelMin === 0 ? '이동 없음' : formatDuration(r.travelMin));
+        parts.push('<li class="print-stop">');
+        parts.push(`<div class="print-stop-head">
+          <span class="print-num" style="background:${cat.color}">${r.number}</span>
+          <span class="print-stop-title">${escHtml(s.title)}</span>
+          ${s.fixed ? '<span class="print-tag print-tag-fixed">고정</span>' : ''}
+          ${cat ? `<span class="print-tag">${escHtml(cat.label)}</span>` : ''}
+          ${s.duplicateFlag ? `<span class="print-tag print-tag-warn">${escHtml(s.duplicateFlag)}</span>` : ''}
+        </div>`);
+        const timeBits = [];
+        if (startP) timeBits.push(`시작 ${startP.text}${startP.suffix ? ` ${startP.suffix}` : ''} ${localAbbr}`);
+        else timeBits.push('시작 시각 미정');
+        if (s.durationMin != null) timeBits.push(`체류 ${formatDuration(s.durationMin)}`);
+        if (arriveP) timeBits.push(`도착 예상 ${arriveP.text}${arriveP.suffix ? ` ${arriveP.suffix}` : ''}`);
+        else if (r.startMin != null) timeBits.push('도착 예상 미확인(이동시간)');
+        if (r.conflict && (r.conflict.type === 'delay' || r.conflict.type === 'tight')) timeBits.push(`⚠ ${r.conflict.message}`);
+        parts.push(`<div class="print-stop-time">${escHtml(timeBits.join(' · '))}</div>`);
+        if (r.index > 0) {
+          const bits = [`이동 ${modeInfo.label}`, travelText];
+          if (r.straightM != null) bits.push(`직선 ${formatDistance(r.straightM)}`);
+          if (r.leg && r.leg.source === 'osrm-driving') bits.push(`도로 ${formatDistance(r.leg.roadDistanceM)} (OSRM driving)`);
+          parts.push(`<div class="print-stop-leg">↳ ${escHtml(bits.join(' · '))}${r.stop.startTime ? '' : ''}</div>`);
+        }
+        if (s.address) parts.push(`<div class="print-addr">주소: ${nl2br(s.address)}</div>`);
+        if (s.hoursNote) parts.push(`<div class="print-line">영업시간 참고: ${escHtml(s.hoursNote)}</div>`);
+        if (s.aiHighlights) parts.push(`<div class="print-line">특색(AI 조사 · 방문 전 재확인): ${nl2br(s.aiHighlights)}</div>`);
+        const vendorBits = [];
+        if (s.bookingStatus) vendorBits.push(`예약 상태: ${s.bookingStatus}`);
+        if (s.vendorContact) vendorBits.push(`현지 연락처: ${s.vendorContact}`);
+        if (s.whatsappUrl) vendorBits.push(`왓츠앱: ${s.whatsappUrl}`);
+        if (s.klookUrl) vendorBits.push(`클룩: ${s.klookUrl}`);
+        if (vendorBits.length) parts.push(`<div class="print-line print-vendor">${escHtml(vendorBits.join(' · '))}</div>`);
+        if (s.lat != null && s.lng != null) parts.push(`<div class="print-coords">좌표: ${s.lat}, ${s.lng}</div>`);
+        if (memoOn && s.memo) parts.push(`<div class="print-memo">메모: ${nl2br(s.memo)}</div>`);
+        if (refOn && s.bookingRef) parts.push(`<div class="print-ref">예약번호(개인용): ${escHtml(s.bookingRef)}</div>`);
+        parts.push('</li>');
+      }
+      parts.push('</ol>');
+    }
+    if (memoOn && notes.length) {
+      parts.push('<div class="print-notes">');
+      for (const n of notes) parts.push(`<div class="print-note-item">메모: ${nl2br(n.text)}</div>`);
+      parts.push('</div>');
+    }
+    parts.push('</section>');
+  }
+  parts.push(`<footer class="print-foot">
+    <div>이 일정표는 공유 여행 플래너 PWA(Phase 1)에서 오프라인으로 생성했습니다. 채택안만 출력되며, 예약번호·개인 메모·바우처·경비는 ${companion || (!memoOn && !refOn) ? '제외' : '선택 포함'}되었습니다.</div>
+    <div>지도·검색 결과에는 특색·사진·영업시간이 포함되지 않으며, 영업시간·셔틀 조건·귀국일은 예약 바우처로 최종 대조가 필요합니다.</div>
+  </footer>`);
+  parts.push('</article>');
+  return parts.join('\n');
+}
+
+// ---------- .ics 캘린더 (채택안만) ----------
+
+function icsEscape(s) {
+  return String(s == null ? '' : s)
+    .replace(/\\/g, '\\\\').replace(/\r?\n/g, '\\n')
+    .replace(/;/g, '\\;').replace(/,/g, '\\,');
+}
+
+function icsFold(line) {
+  // RFC 5545: 75 octets 기준 접기 (간단히 문자 수 기준으로 구현)
+  const out = [];
+  let rest = line;
+  while (rest.length > 74) {
+    out.push(rest.slice(0, 74));
+    rest = ` ${rest.slice(74)}`;
+  }
+  out.push(rest);
+  return out.join('\r\n');
+}
+
+function icsDateTime(dateStr, minutes) {
+  const dayShift = Math.floor(minutes / 1440);
+  const d = addDays(dateStr, dayShift);
+  const m = ((minutes % 1440) + 1440) % 1440;
+  const hh = String(Math.floor(m / 60)).padStart(2, '0');
+  const mm = String(m % 60).padStart(2, '0');
+  return `${d.replace(/-/g, '')}T${hh}${mm}00`;
+}
+
+function icsUtcNow(date = new Date()) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `${date.getUTCFullYear()}${p(date.getUTCMonth() + 1)}${p(date.getUTCDate())}T${p(date.getUTCHours())}${p(date.getUTCMinutes())}${p(date.getUTCSeconds())}Z`;
+}
+
+export function buildICS(store, { includeMemos = false, now = new Date() } = {}) {
+  const trip = store.getTrip();
+  const tzid = trip.localTz || 'Asia/Makassar';
+  const lines = [
+    'BEGIN:VCALENDAR',
+    'VERSION:2.0',
+    'PRODID:-//Shared Trip Planner PWA//Phase1//KO',
+    'CALSCALE:GREGORIAN',
+    'METHOD:PUBLISH',
+    `X-WR-CALNAME:${icsEscape(trip.title || '여행 일정')}`,
+    `X-WR-TIMEZONE:${tzid}`,
+    'BEGIN:VTIMEZONE',
+    `TZID:${tzid}`,
+    'BEGIN:STANDARD',
+    'DTSTART:19700101T000000',
+    'TZOFFSETFROM:+0800',
+    'TZOFFSETTO:+0800',
+    'TZNAME:WITA',
+    'END:STANDARD',
+    'END:VTIMEZONE',
+  ];
+  let count = 0;
+  let skipped = 0;
+  for (const day of store.getDays()) {
+    const variant = day.variants.find((v) => v.id === day.adoptedVariantId) || day.variants[0];
+    if (!variant) continue;
+    const stops = store.getVariantStops(day.id, variant.id);
+    const rows = computeItinerary(stops, store.legLookup());
+    for (const r of rows) {
+      const s = r.stop;
+      if (r.plannedStartMin == null) { skipped += 1; continue; }
+      const dur = Number(s.durationMin) > 0 ? Number(s.durationMin) : 30;
+      const startStr = icsDateTime(day.date, r.plannedStartMin);
+      const endStr = icsDateTime(day.date, r.plannedStartMin + dur);
+      const descParts = [];
+      if (s.address) descParts.push(s.address);
+      if (s.aiHighlights) descParts.push(`특색(재확인): ${s.aiHighlights}`);
+      if (s.bookingStatus) descParts.push(`예약 상태: ${s.bookingStatus}`);
+      if (includeMemos && s.memo) descParts.push(`메모: ${s.memo}`);
+      descParts.push('채택안 기준 · 공유 여행 플래너 PWA');
+      lines.push('BEGIN:VEVENT');
+      lines.push(`UID:${icsEscape(s.id)}@trip-planner-pwa`);
+      lines.push(`DTSTAMP:${icsUtcNow(now)}`);
+      lines.push(`DTSTART;TZID=${tzid}:${startStr}`);
+      lines.push(`DTEND;TZID=${tzid}:${endStr}`);
+      lines.push(icsFold(`SUMMARY:${icsEscape(`${r.number}. ${s.title}${s.fixed ? ' (고정)' : ''}`)}`));
+      if (s.address) lines.push(icsFold(`LOCATION:${icsEscape(s.address)}`));
+      lines.push(icsFold(`DESCRIPTION:${icsEscape(descParts.join('\n'))}`));
+      lines.push('END:VEVENT');
+      count += 1;
+    }
+  }
+  lines.push('END:VCALENDAR');
+  return { ics: lines.map(icsFold).join('\r\n') + '\r\n', count, skipped };
+}
+
+// ---------- 가계부 CSV (UTF-8 BOM) ----------
+
+function csvCell(v) {
+  const s = String(v == null ? '' : v);
+  if (/[",\r\n]/.test(s)) return `"${s.replace(/"/g, '""')}"`;
+  return s;
+}
+
+export function buildExpenseCSV(store) {
+  const trip = store.getTrip();
+  const header = ['날짜', '항목', '분류', '통화', '금액', '결제자', '참여자(분담 가중치)', '적용환율(KRW)', '환율 기준일', '원화환산', '반올림 규칙', '선결제', '환불', '송금완료'];
+  const rows = [header];
+  for (const e of [...store.state.expenses].sort((a, b) => String(a.date).localeCompare(String(b.date)))) {
+    const krw = Math.round((Number(e.amount) || 0) * (Number(e.rateToKRW) || 0));
+    rows.push([
+      e.date || '', e.title || '', e.category || '', e.currency || '', e.amount ?? '',
+      store.memberLabel(e.payerId),
+      (e.splits || []).map((s) => `${store.memberLabel(s.personId)}(${s.share})`).join(' / '),
+      e.rateToKRW ?? '', e.rateAsOf || '', krw, e.roundingRule || '',
+      e.settlement?.prepaid ? 'Y' : 'N', e.settlement?.refunded ? 'Y' : 'N', e.settlement?.transferred ? 'Y' : 'N',
+    ]);
+  }
+  // 정산 요약 블록
+  const st = computeSettlement(store.state.expenses, trip.members || []);
+  rows.push([]);
+  rows.push(['정산 요약(원화)']);
+  rows.push(['사람', '결제', '분담', '차액(받을+/줄-)']);
+  for (const r of st.rows) rows.push([store.memberLabel(r.personId), r.paidKRW, r.shareKRW, r.netKRW]);
+  rows.push([]);
+  rows.push(['정산 이체']);
+  rows.push(['보낼 사람', '받을 사람', '금액(KRW)']);
+  for (const t of st.transfers) rows.push([store.memberLabel(t.from), store.memberLabel(t.to), t.amountKRW]);
+  return '\uFEFF' + rows.map((r) => r.map(csvCell).join(',')).join('\r\n') + '\r\n';
+}
+
+// ---------- 파일 이름 도우미 ----------
+
+export function stampForFile(date = new Date()) {
+  const p = (n) => String(n).padStart(2, '0');
+  return `${date.getFullYear()}${p(date.getMonth() + 1)}${p(date.getDate())}-${p(date.getHours())}${p(date.getMinutes())}`;
+}
+
+export function exportFilename(store, kind, ext) {
+  const trip = store.getTrip();
+  return `${safeFilename(trip?.title || 'trip')}_${kind}_${stampForFile()}.${ext}`;
+}
+
+export { formatMonthDay };
