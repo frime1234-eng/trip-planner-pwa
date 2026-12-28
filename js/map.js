@@ -15,6 +15,68 @@ import { haversineMeters, formatDistance, formatDuration, formatTimeParts } from
 const OSRM_CACHE_KEY = 'trip_osrm_cache_v1';
 const memCache = new Map();
 
+// ---------- v1.8.0: 플로팅 검색 카테고리 칩 · 최근 검색 기록 ----------
+
+/** 최근 검색 기록 저장 키 (localStorage · 최대 2개) */
+export const RECENT_SEARCH_KEY = 'trip_planner_recent_searches_v1';
+export const RECENT_SEARCH_LIMIT = 2;
+
+/**
+ * 지도 위 가로 스크롤 카테고리 칩 7종 — label 은 화면 표시, query 는 Places Text Search 질의.
+ * 칩을 누르면 지금 보이는 지도 뷰포트 경계(locationRestriction.rectangle) 안에서만 검색한다.
+ */
+export const CATEGORY_CHIPS = Object.freeze([
+  { id: 'food', label: '음식점', query: '음식점', icon: '🍽️' },
+  { id: 'hotel', label: '호텔', query: '호텔', icon: '🏨' },
+  { id: 'attraction', label: '즐길거리', query: '즐길거리 관광지', icon: '🎡' },
+  { id: 'museum', label: '박물관', query: '박물관', icon: '🏛️' },
+  { id: 'transit', label: '대중교통', query: '대중교통 역', icon: '🚌' },
+  { id: 'pharmacy', label: '약국', query: '약국', icon: '💊' },
+  { id: 'atm', label: 'ATM', query: 'ATM', icon: '🏧' },
+].map((c) => Object.freeze(c)));
+
+function normalizeRecentQuery(q) {
+  return String(q == null ? '' : q).trim().replace(/\s+/g, ' ');
+}
+
+/** localStorage 에 저장된 최근 검색 기록(최대 2개 · 중복 제거 · 2자 이상만) */
+export function loadRecentSearches() {
+  try {
+    if (typeof localStorage === 'undefined' || !localStorage) return [];
+    const raw = JSON.parse(localStorage.getItem(RECENT_SEARCH_KEY) || '[]');
+    if (!Array.isArray(raw)) return [];
+    const out = [];
+    for (const item of raw) {
+      const q = normalizeRecentQuery(item);
+      if (q.length < 2) continue;
+      if (out.some((x) => x.toLowerCase() === q.toLowerCase())) continue;
+      out.push(q);
+      if (out.length >= RECENT_SEARCH_LIMIT) break;
+    }
+    return out;
+  } catch (e) { return []; }
+}
+
+/** 새 검색어를 맨 앞에 추가(중복 제거 · 최대 2개만 유지)하고 저장한 뒤 목록을 돌려준다 */
+export function pushRecentSearch(query) {
+  const q = normalizeRecentQuery(query);
+  if (q.length < 2) return loadRecentSearches();
+  const prev = loadRecentSearches();
+  const next = [q, ...prev.filter((x) => x.toLowerCase() !== q.toLowerCase())].slice(0, RECENT_SEARCH_LIMIT);
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage) localStorage.setItem(RECENT_SEARCH_KEY, JSON.stringify(next));
+  } catch (e) { /* 저장 공간 부족·프라이빗 모드 무시 */ }
+  return next;
+}
+
+/** 최근 검색 기록 비우기 */
+export function clearRecentSearches() {
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage) localStorage.removeItem(RECENT_SEARCH_KEY);
+  } catch (e) { /* ignore */ }
+  return [];
+}
+
 const esc = (s) => String(s == null ? '' : s)
   .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
   .replace(/"/g, '&quot;').replace(/'/g, '&#39;');

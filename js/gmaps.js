@@ -409,12 +409,36 @@ export function __resetGoogleMapsLoaderForTest() {
 // ---------- 2) Places API (New) — 2단계 검색 ----------
 
 /**
+ * v1.8.0: 지도 뷰포트 경계({ south, west, north, east }) → Places API (New) Text Search 의
+ * locationRestriction.rectangle. 값이 모두 유효하고 범위가 맞을 때만 객체를 만들고 아니면 null.
+ * (locationRestriction 이 있으면 locationBias 는 같이 보내지 않는다 — 두 필터를 함께 넣으면 API 오류)
+ */
+export function buildLocationRestriction(bounds) {
+  if (!bounds || typeof bounds !== 'object') return null;
+  const south = Number(bounds.south);
+  const west = Number(bounds.west);
+  const north = Number(bounds.north);
+  const east = Number(bounds.east);
+  if (![south, west, north, east].every((n) => Number.isFinite(n))) return null;
+  if (south < -90 || north > 90 || west < -180 || east > 180) return null;
+  if (south >= north || west >= east) return null;
+  return {
+    rectangle: {
+      low: { latitude: south, longitude: west },
+      high: { latitude: north, longitude: east },
+    },
+  };
+}
+
+/**
  * 1단계: Text Search (New) 요청 — 가벼운 필드만.
  * POST https://places.googleapis.com/v1/places:searchText
  * X-Goog-FieldMask: places.id,places.displayName,places.formattedAddress,places.location,
  *                   places.rating,places.userRatingCount,places.primaryTypeDisplayName,places.googleMapsUri
+ * v1.8.0: bounds({ south, west, north, east }) 가 유효하면 body 에 locationRestriction.rectangle 을 넣는다
+ *         (locationBias 는 동시에 넣지 않는다 — 있으면 API 가 거부한다).
  */
-export function buildPlacesSearchRequest(query, { apiKey, language, region, maxResults = 5 } = {}) {
+export function buildPlacesSearchRequest(query, { apiKey, language, region, maxResults = 5, bounds = null } = {}) {
   const key = String(apiKey || getGoogleMapsApiKey() || '').trim();
   const body = {
     textQuery: String(query || '').trim(),
@@ -422,6 +446,8 @@ export function buildPlacesSearchRequest(query, { apiKey, language, region, maxR
     regionCode: region || MAPS_CONFIG.region || 'KR',
     maxResultCount: Math.max(1, Math.min(20, Math.round(Number(maxResults) || 5))),
   };
+  const restriction = buildLocationRestriction(bounds);
+  if (restriction) body.locationRestriction = restriction;
   return {
     url: PLACES_TEXT_SEARCH_URL,
     method: 'POST',
@@ -541,19 +567,24 @@ function friendlyPlacesError(status, data) {
  * 오류 메시지와 「Google 지도에서 직접 검색」 링크를 보여 준다.
  * @returns {Promise<{ok:boolean, results?:Array, cached?:boolean, error?:string, provider?:string}>}
  */
-export async function searchPlacesGoogle(query, { apiKey, language, region, maxResults = 5, fetchImpl } = {}) {
+export async function searchPlacesGoogle(query, { apiKey, language, region, maxResults = 5, fetchImpl, bounds = null } = {}) {
   const q = String(query || '').trim();
   if (q.length < 2) return { ok: false, error: '검색어를 2자 이상 입력하세요.', results: [] };
   const key = String(apiKey || getGoogleMapsApiKey() || '').trim();
   if (!key) return { ok: false, code: 'no-key', error: 'Google Maps API 키가 설정되지 않았어요.', results: [] };
 
+  // v1.8.0: bounds 가 있으면 캐시 키를 경계까지 포함한다 — 같은 질의라도 화면 영역이 다르면 다시 조회한다
+  const restriction = buildLocationRestriction(bounds);
+  const boundsKey = restriction
+    ? `rect:${restriction.rectangle.low.latitude.toFixed(5)},${restriction.rectangle.low.longitude.toFixed(5)},${restriction.rectangle.high.latitude.toFixed(5)},${restriction.rectangle.high.longitude.toFixed(5)}`
+    : '';
   const cache = readCache(GOOGLE_SEARCH_CACHE_KEY);
-  const ck = `${MAPS_CONFIG.language || 'ko'}|${q.toLowerCase().replace(/\s+/g, ' ')}`;
+  const ck = `${MAPS_CONFIG.language || 'ko'}|${q.toLowerCase().replace(/\s+/g, ' ')}${boundsKey ? `|${boundsKey}` : ''}`;
   if (cache[ck] && Array.isArray(cache[ck].results)) {
     return { ok: true, results: cache[ck].results, cached: true, provider: 'google' };
   }
 
-  const req = buildPlacesSearchRequest(q, { apiKey: key, language, region, maxResults });
+  const req = buildPlacesSearchRequest(q, { apiKey: key, language, region, maxResults, bounds: restriction ? bounds : null });
   const doFetch = fetchImpl || (typeof fetch === 'function' ? fetch : null);
   if (!doFetch) return { ok: false, code: 'no-fetch', error: '이 환경에서는 네트워크 검색을 사용할 수 없어요.', results: [] };
   try {
@@ -577,6 +608,10 @@ export async function searchPlacesGoogle(query, { apiKey, language, region, maxR
     return { ok: false, code: 'network-error', error: `Google 장소 검색 실패: ${e && e.message ? e.message : e}`, results: [] };
   }
 }
+
+// v1.8.0 명세 이름과의 호환 별칭 — Text Search 요청 빌더 · 검색 실행 함수 (동일 함수)
+export const buildTextSearchRequest = buildPlacesSearchRequest;
+export const searchPlacesText = searchPlacesGoogle;
 
 /**
  * 2단계 상세 — Place Details (New). 사용자가 「상세 보기」를 누를 때만 호출한다.
@@ -884,6 +919,15 @@ let gmapSearchMarker = null; // v1.5.1: 검색 결과 미리보기 핀 — 번�
 let gmapSearchInfo = null;
 let gmapPoiMarker = null; // v1.7.0: 지도 POI 아이콘 클릭 시 장미색 미리보기 핀
 let gmapPoiPreview = null; // { placeId, lat, lng }
+let gmapChipMarkers = []; // v1.8.0: 카테고리 칩 검색 결과 핀 여러 개(일정 번호 핀·장미색 미리보기 핀과 색/모양 구분)
+
+/** v1.8.0: 카테고리 칩 검색 결과 핀 색 — 일정 카테고리 색·장미색(#E11D48)·호박색(#F59E0B)과 겹치지 않는 짙은 남색 */
+export const CHIP_PIN_COLOR = '#0F172A';
+
+/** v1.8.0: 카테고리 칩 결과 핀 상태 (테스트·디버그용) */
+export function getGoogleMapChipPinsState() {
+  return { count: gmapChipMarkers.length };
+}
 let gmapPoiClickEnabled = true; // 명시적 좌표 찍기 모드(📍 핀 찍기)에서는 app.js 가 false 로 끈다
 let gmapCallbacks = {};
 let lastMountError = '';
@@ -961,7 +1005,7 @@ export function buildGooglePinContent(marker = {}) {
   if (typeof document === 'undefined') return null;
   const el = document.createElement('div');
   const searchPreview = !!marker.searchPreview;
-  el.className = `tp-pin tp-gmap-pin${marker.selected && !searchPreview ? ' is-selected' : ''}${marker.small ? ' is-small' : ''}${searchPreview ? ' is-search-preview' : (marker.preview ? ' is-preview' : '')}`;
+  el.className = `tp-pin tp-gmap-pin${marker.selected && !searchPreview ? ' is-selected' : ''}${marker.small ? ' is-small' : ''}${marker.chipPin ? ' is-chip-pin' : ''}${searchPreview ? ' is-search-preview' : (marker.preview ? ' is-preview' : '')}`;
   el.style.background = marker.color || '#64748B';
   el.textContent = String(marker.label == null ? '' : marker.label);
   if (marker.title) el.title = String(marker.title);
@@ -1067,12 +1111,14 @@ export function isGoogleMapMountedOn(el) {
 
 export function destroyGoogleMap() {
   for (const mk of gmapMarkers) removeMarker(mk);
+  for (const mk of gmapChipMarkers) removeMarker(mk);
   for (const ln of gmapPolylines) {
     try { if (typeof ln.setMap === 'function') ln.setMap(null); } catch (e) { /* ignore */ }
   }
   if (gmapPreviewMarker) removeMarker(gmapPreviewMarker);
   if (gmapSearchMarker) removeMarker(gmapSearchMarker);
   if (gmapPoiMarker) removeMarker(gmapPoiMarker);
+  gmapChipMarkers = [];
   if (gmapInfoWindow && typeof gmapInfoWindow.close === 'function') {
     try { gmapInfoWindow.close(); } catch (e) { /* ignore */ }
   }
@@ -1097,7 +1143,7 @@ function readLatLng(pos) {
   return { lat, lng };
 }
 
-function makeMarker(m, { draggable = false, preview = false, searchPreview = false, onClick = null } = {}) {
+function makeMarker(m, { draggable = false, preview = false, searchPreview = false, chipPin = false, onClick = null } = {}) {
   const mapsApi = getMapsApi();
   if (!mapsApi) return null;
   // AdvancedMarkerElement 는 mapId 가 설정된 지도에서만 사용한다 — mapId 가 없으면 legacy Marker 로 그린다
@@ -1109,7 +1155,7 @@ function makeMarker(m, { draggable = false, preview = false, searchPreview = fal
   let el = null;
 
   if (AdvancedMarker) {
-    el = buildGooglePinContent({ ...m, preview: preview && !searchPreview, searchPreview });
+    el = buildGooglePinContent({ ...m, preview: preview && !searchPreview, searchPreview, chipPin });
     mk = new AdvancedMarker({
       map: gmap,
       position,
@@ -1131,16 +1177,17 @@ function makeMarker(m, { draggable = false, preview = false, searchPreview = fal
         fillOpacity: 1,
         strokeColor: '#ffffff',
         strokeWeight: searchPreview ? 3 : 2,
-        scale: searchPreview ? 16 : (m.small ? 11 : 14),
+        scale: searchPreview ? 16 : (chipPin ? 10 : (m.small ? 11 : 14)),
       },
       label: {
         text: String(m.label == null ? '' : m.label),
         color: '#ffffff',
-        fontSize: searchPreview ? '15px' : '12px',
+        fontSize: searchPreview ? '15px' : (chipPin ? '11px' : '12px'),
         fontWeight: '700',
       },
     };
     if (searchPreview) opts.zIndex = 40;
+    else if (chipPin) opts.zIndex = 30;
     else if (m.selected) opts.zIndex = 20;
     mk = new Marker(opts);
   }
@@ -1340,12 +1387,14 @@ function showPoiPreviewPin(pin = {}) {
  * searchPin:  v1.5.1 검색 결과 미리보기 핀(장미색·별도 관리) — panTo+줌, InfoWindow 자동 열기
  * poiPin:     v1.7.0 지도 POI 아이콘 클릭 미리보기 핀(장미색) — 시트가 열려 있는 동안 유지, panTo 없음
  */
-export function renderGoogleMapItems({ markers = [], lines = [], previewPin = null, searchPin = null, poiPin = null, fit = true } = {}) {
+export function renderGoogleMapItems({ markers = [], lines = [], previewPin = null, searchPin = null, poiPin = null, chipPins = null, fit = true } = {}) {
   if (!gmap || !isGoogleMapsReady()) return;
   const mapsApi = getMapsApi();
   if (!mapsApi) return;
 
   for (const mk of gmapMarkers) removeMarker(mk);
+  for (const mk of gmapChipMarkers) removeMarker(mk);
+  gmapChipMarkers = [];
   for (const ln of gmapPolylines) { try { if (typeof ln.setMap === 'function') ln.setMap(null); } catch (e) { /* ignore */ } }
   if (gmapPreviewMarker) { removeMarker(gmapPreviewMarker); gmapPreviewMarker = null; }
   if (gmapSearchMarker) { removeMarker(gmapSearchMarker); gmapSearchMarker = null; }
@@ -1430,8 +1479,33 @@ export function renderGoogleMapItems({ markers = [], lines = [], previewPin = nu
   }
 
   // v1.7.0: POI 클릭 미리보기 핀 — 시트가 열려 있는 동안 같은 좌표에 장미색 핀 유지 (panTo 없음)
-  if (poiPin && Number.isFinite(Number(poiPin.lat)) && Number.isFinite(Number(poiPin.lng))) {
+  if (poiPin && Number.isFinite(Number(poiPin.lat)) && Number.isFinite(Number(poiPin.lng)) && !gmapSearchMarker) {
     showPoiPreviewPin({ placeId: poiPin.placeId || '', lat: Number(poiPin.lat), lng: Number(poiPin.lng), title: poiPin.title || poiPin.name || '선택한 장소' });
+  }
+
+  // v1.8.0: 카테고리 칩 검색 결과 핀 — 여러 개를 가볍게 표시(짙은 남색 소형 핀 + 번호). fit 범위에는 넣지 않는다(뷰포트가 이미 기준).
+  if (Array.isArray(chipPins) && chipPins.length) {
+    chipPins.forEach((cp, idx) => {
+      const lat = Number(cp && cp.lat);
+      const lng = Number(cp && cp.lng);
+      if (!Number.isFinite(lat) || !Number.isFinite(lng)) return;
+      const num = cp.label != null ? String(cp.label) : String(idx + 1);
+      const resultIndex = Number.isFinite(Number(cp.index)) ? Number(cp.index) : idx;
+      const cm = makeMarker({
+        lat, lng,
+        label: num,
+        color: cp.color || CHIP_PIN_COLOR,
+        small: true,
+        chipPin: true,
+        title: cp.title || cp.name || `검색 결과 ${num}`,
+      }, {
+        chipPin: true,
+        onClick: () => {
+          if (typeof gmapCallbacks.onChipPinClick === 'function') gmapCallbacks.onChipPinClick(resultIndex);
+        },
+      });
+      if (cm) gmapChipMarkers.push(cm);
+    });
   }
 
   // 임시 핀 (드래그 가능)
@@ -1497,6 +1571,30 @@ export function closeGoogleInfoWindow() {
   if (gmapInfoWindow && typeof gmapInfoWindow.close === 'function') {
     try { gmapInfoWindow.close(); } catch (e) { /* ignore */ }
   }
+}
+
+/**
+ * v1.8.0: 지금 보이는 지도 뷰포트 경계 — { south, west, north, east } 또는 null.
+ * 카테고리 칩 검색의 Places locationRestriction.rectangle 에 그대로 전달한다.
+ */
+export function getGoogleMapBounds() {
+  if (!gmap) return null;
+  let b = null;
+  try { b = typeof gmap.getBounds === 'function' ? gmap.getBounds() : null; } catch (e) { b = null; }
+  if (!b) return null;
+  const read = (p, k) => {
+    if (!p) return NaN;
+    return typeof p[k] === 'function' ? Number(p[k]()) : Number(p[k]);
+  };
+  const ne = typeof b.getNorthEast === 'function' ? b.getNorthEast() : b.northEast;
+  const sw = typeof b.getSouthWest === 'function' ? b.getSouthWest() : b.southWest;
+  const south = read(sw, 'lat');
+  const west = read(sw, 'lng');
+  const north = read(ne, 'lat');
+  const east = read(ne, 'lng');
+  if (![south, west, north, east].every((n) => Number.isFinite(n))) return null;
+  if (south >= north || west >= east) return null;
+  return { south, west, north, east };
 }
 
 /** 모바일 전체 화면 지도 — 해당 좌표로 이동 */
