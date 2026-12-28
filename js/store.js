@@ -10,7 +10,7 @@
 import {
   SCHEMA_VERSION, DB_NAME, DB_VERSION, ENTITY_STORES, DEFAULT_ROUNDING_RULE, CURRENCIES, TRIP_STORE,
 } from './schema.js';
-import { isoNow, isValidTime, isValidLat, isValidLng, isValidDateStr, addDays } from './time.js';
+import { isoNow, isValidTime, isValidLat, isValidLng, isValidDateStr, addDays, parseTime, effectiveDurationMin, legDurationUsable, formatTime } from './time.js';
 import { buildBaliSeed, VERIFIED_COORDS } from './seed.js';
 import { isLegacyV1, migrateV1ToV11 } from './schema-migrations/v1_to_v1.1.js';
 
@@ -37,6 +37,7 @@ export function defaultStopFields() {
     cat: 'etc',
     fixed: false,
     startTime: '',
+    endTime: '',
     durationMin: 30,
     bufferMin: 10,
     lat: null,
@@ -245,6 +246,7 @@ export function validateImportDoc(rawDoc) {
     if (s.dayId && s.variantId && !variantIds.has(`${s.dayId}::${s.variantId}`)) errors.push(`${s.id}: ${s.dayId}에 없는 variantId ${s.variantId}`);
     if (s.type !== 'note') {
       if (s.startTime && !isValidTime(s.startTime)) errors.push(`${s.id}: startTime 형식 오류 (${s.startTime})`);
+      if (s.endTime && !isValidTime(s.endTime)) errors.push(`${s.id}: endTime 형식 오류 (${s.endTime})`);
       if (s.lat != null && !isValidLat(s.lat)) errors.push(`${s.id}: lat 범위 오류 (${s.lat})`);
       if (s.lng != null && !isValidLng(s.lng)) errors.push(`${s.id}: lng 범위 오류 (${s.lng})`);
     }
@@ -444,6 +446,7 @@ export class TripStore {
         title: trip.title, startDate: trip.startDate, endDate: trip.endDate,
         endDateStatus: trip.endDateStatus || '', returnDateStatus: trip.returnDateStatus || '',
         homeTz: trip.homeTz, localTz: trip.localTz,
+        seedVersion: trip.seedVersion || '',
         members: clone(trip.members || []), currencyRates: clone(trip.currencyRates || []),
       },
       days: clone(this.state.days),
@@ -564,6 +567,33 @@ export class TripStore {
     await this._saveActiveSnapshot();
     this._notify('trip-switch');
     return doc.tripId;
+  }
+
+  /**
+   * 기본 시드 문서를 "새 여행"으로 추가하고 연다 — 지금 보고 있는 여행은 그대로 보존된다.
+   * (기존 기기의 옛 시드를 덮어쓰지 않고, 최신 기본 일정을 별도 여행으로 엽니다)
+   */
+  async createTripFromSeed(seedDoc, { label = '최신 기본 일정으로 새 여행 만들기' } = {}) {
+    if (!seedDoc) throw new Error('시드 문서가 없습니다.');
+    await this._saveActiveSnapshot();
+    const doc = clone(seedDoc);
+    const id = genId('trip');
+    doc.tripId = id;
+    doc.revision = 1;
+    doc.updatedAt = isoNow();
+    const v = validateImportDoc(doc);
+    if (!v.ok) throw new Error(v.errors[0]);
+    const stopCount = doc.stops.filter((s) => s.type !== 'note').length;
+    this.trips.push({
+      id, title: doc.trip.title, startDate: doc.trip.startDate, endDate: doc.trip.endDate,
+      updatedAt: doc.updatedAt, dayCount: doc.days.length, stopCount, revision: 1,
+    });
+    this.activeTripId = id;
+    await this._loadDocInternal(doc, { source: 'seed', preservePhotos: true });
+    this._undoStack = [];
+    await this._saveActiveSnapshot();
+    this._notify('trip-switch');
+    return id;
   }
 
   async duplicateTrip(id = null) {
@@ -1067,6 +1097,68 @@ export class TripStore {
     });
   }
 
+  /**
+   * 시간 전용 팝업 저장 — 시작/종료 시각·체류·고정 여부를 한 번에 수정하고,
+   * pushFollowing 이면 뒤따르는 "유동(고정 아님)" 일정의 시작 시각만 자동으로 밀어 준다.
+   *  · 🔒 고정(fixed) 일정의 시작 시각은 절대 바꾸지 않는다 (그 뒤 유동 일정은 고정 일정 종료 기준으로 계산)
+   *  · 앞 종료 + 이동시간 + 앞 여유(bufferMin) 기준. 이동시간이 미확인인 구간을 만나면 그 뒤는 건드리지 않고 멈춘다.
+   *  · 모든 변경은 한 Undo 단계로 묶는다.
+   * @returns {{saved: object, pushed: Array<{id,title,startTime}>, stoppedAt: string|null}}
+   */
+  async saveStopTime(id, patch, { pushFollowing = false, label = '시간 수정' } = {}) {
+    return this._withGroup(label, async () => {
+      const cur = this.getStop(id);
+      if (!cur || cur.type === 'note') throw new Error('장소를 찾을 수 없습니다.');
+      const next = { ...cur, ...patch };
+      const saved = await this._write('stops', id, next, {
+        label,
+        summary: `${label}: ${cur.title || cur.id} ${next.startTime || '미정'}${next.endTime ? `~${next.endTime}` : ''}`,
+        entityType: 'stop',
+      });
+      const pushed = [];
+      let stoppedAt = null;
+      if (pushFollowing && isValidTime(next.startTime)) {
+        const stops = this.getVariantStops(cur.dayId, cur.variantId);
+        const startIdx = stops.findIndex((s) => s.id === id);
+        let prevEnd = parseTime(next.startTime) + effectiveDurationMin(next);
+        let prevStop = this.getStop(id);
+        for (let i = startIdx + 1; i < stops.length; i += 1) {
+          const t = this.getStop(stops[i].id);
+          if (!t) break;
+          const leg = this.getLeg(prevStop.id, t.id);
+          if (!legDurationUsable(leg, leg?.mode || 'car')) { stoppedAt = t.title || t.id; break; }
+          const travel = Number(leg.durationMin) || 0;
+          const buffer = Number(prevStop.bufferMin) || 0;
+          const arrive = prevEnd + travel + buffer;
+          if (t.fixed) {
+            // 고정 일정은 시작 시각을 건드리지 않는다 — 이미 늦었으면 실제 시작은 도착 시각
+            const fixedStart = isValidTime(t.startTime) ? parseTime(t.startTime) : null;
+            const actualStart = fixedStart != null ? Math.max(fixedStart, arrive) : arrive;
+            prevEnd = actualStart + effectiveDurationMin(t);
+          } else {
+            const hhmm = formatTime(((arrive % 1440) + 1440) % 1440);
+            const stay = effectiveDurationMin(t);
+            // 직접 입력한 종료 시각(endTime)이 있으면 체류가 그대로 유지되도록 종료 시각도 같이 옮긴다
+            const newEnd = isValidTime(t.endTime) ? formatTime((((arrive + stay) % 1440) + 1440) % 1440) : '';
+            if (t.startTime !== hhmm || (newEnd && t.endTime !== newEnd)) {
+              const nextT = { ...t, startTime: hhmm };
+              if (newEnd) nextT.endTime = newEnd;
+              await this._write('stops', t.id, nextT, {
+                label,
+                summary: `뒤 유동 일정 자동 밀기: ${t.title || t.id} → ${hhmm}${newEnd ? `~${newEnd}` : ''}`,
+                entityType: 'stop',
+              });
+              pushed.push({ id: t.id, title: t.title, startTime: hhmm, ...(newEnd ? { endTime: newEnd } : {}) });
+            }
+            prevEnd = arrive + stay;
+          }
+          prevStop = t;
+        }
+      }
+      return { saved, pushed, stoppedAt };
+    });
+  }
+
   /** 플랜 B 가 등록돼 있는지 (이름·메모·좌표 중 하나라도 있으면) */
   hasPlanB(stop) {
     const pb = stop && stop.planB;
@@ -1543,6 +1635,7 @@ export class TripStore {
           planB: { title: s.planB?.title || '', lat: s.planB?.lat ?? null, lng: s.planB?.lng ?? null, memo: includeMemos ? (s.planB?.memo || '') : '' },
         };
         if (s.duplicateFlag) out.duplicateFlag = s.duplicateFlag;
+        if (s.endTime) out.endTime = s.endTime;
         // Google Places 상세(선택) — 값이 있을 때만 내보낸다(기존 내보내기 모양 유지)
         if (s.googleMapsURI) out.googleMapsURI = s.googleMapsURI;
         if (s.googlePlaceId) out.googlePlaceId = s.googlePlaceId;
@@ -1580,6 +1673,7 @@ export class TripStore {
         title: trip.title, startDate: trip.startDate, endDate: trip.endDate,
         endDateStatus: trip.endDateStatus || '', returnDateStatus: trip.returnDateStatus || '',
         homeTz: trip.homeTz, localTz: trip.localTz,
+        seedVersion: trip.seedVersion || '',
         members: clone(trip.members || []),
         currencyRates: clone(trip.currencyRates || []),
       },
@@ -1639,6 +1733,7 @@ export class TripStore {
       endDate: tripIn.endDate || '',
       endDateStatus: tripIn.endDateStatus || '',
       returnDateStatus: tripIn.returnDateStatus || '',
+      seedVersion: tripIn.seedVersion || doc.seedVersion || '',
       homeTz: tripIn.homeTz || 'Asia/Seoul',
       localTz: tripIn.localTz || 'Asia/Makassar',
       members: clone(tripIn.members || []),
@@ -1681,6 +1776,7 @@ export class TripStore {
         n.lat = isValidLat(n.lat) ? n.lat : null;
         n.lng = isValidLng(n.lng) ? n.lng : null;
         n.startTime = isValidTime(n.startTime) ? n.startTime : '';
+        n.endTime = isValidTime(n.endTime) ? n.endTime : '';
       }
       return n;
     });

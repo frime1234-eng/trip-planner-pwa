@@ -23,7 +23,7 @@ export const FORBIDDEN_ENTITIES = [
 ];
 
 export const STOP_FIELDS = [
-  'title', 'cat', 'fixed', 'startTime', 'durationMin', 'bufferMin', 'lat', 'lng', 'address',
+  'title', 'cat', 'fixed', 'startTime', 'endTime', 'durationMin', 'bufferMin', 'lat', 'lng', 'address',
   'memo', 'vendorContact', 'whatsappUrl', 'klookUrl', 'bookingStatus', 'aiHighlights', 'hoursNote',
   'planB', 'order', 'dayId', 'variantId',
 ];
@@ -205,6 +205,11 @@ function validateStopFields(fields, { isNote = false, errors, label }) {
         if (v === '' || v == null) out.startTime = '';
         else if (!isValidTime(v)) errors.push(`${label}: startTime은 'HH:MM'(00:00~23:59) 형식이어야 합니다 (${display(v)})`);
         else out.startTime = v;
+        break;
+      case 'endTime':
+        if (v === '' || v == null) out.endTime = '';
+        else if (!isValidTime(v)) errors.push(`${label}: endTime은 'HH:MM'(00:00~23:59) 형식이어야 합니다 (${display(v)})`);
+        else out.endTime = v;
         break;
       case 'durationMin':
       case 'bufferMin':

@@ -123,6 +123,7 @@ export function buildGoogleMapsScriptUrl(apiKey, { language, region, callback } 
 
 let loaderState = { key: '', status: 'idle', error: '', code: '' }; // idle | loading | ready | error
 let loadPromise = null;
+let loadSeq = 0; // 로드 세대 — reset/새 로드가 있으면 이전 로드의 늦은 완료(타이머·onerror)는 무시한다
 let authFailedFor = ''; // gm_authFailure 로 실패한 키 (다른 키로 다시 시도하면 해제)
 let finishPending = null;
 let libraryState = { maps: null, marker: null };
@@ -239,11 +240,17 @@ export function loadGoogleMaps(apiKey, options = {}) {
 
   const promise = new Promise((resolve) => {
     let settled = false;
+    const mySeq = ++loadSeq;
     const done = (result) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
       if (finishPending === done) finishPending = null;
+      if (mySeq !== loadSeq) {
+        // 그사이 resetGoogleMapsLoader() 또는 새 키 로드가 시작됨 — 지난 요청 결과로 현재 상태를 덮지 않는다
+        resolve({ ok: false, code: 'superseded', error: '' });
+        return;
+      }
       if (result.ok) {
         loaderState = { key, status: 'ready', error: '', code: '' };
       } else {
@@ -286,6 +293,7 @@ export function loadGoogleMaps(apiKey, options = {}) {
 
 /** 로더 상태 만 초기화(오류 구독자는 유지) — 키를 다시 저장해 재시도할 때 사용 */
 export function resetGoogleMapsLoader() {
+  loadSeq += 1; // 진행 중이던 로드의 늦은 완료 무시
   removeScriptEl();
   loaderState = { key: '', status: 'idle', error: '', code: '' };
   loadPromise = null;

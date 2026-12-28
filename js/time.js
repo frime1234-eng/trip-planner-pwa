@@ -45,6 +45,44 @@ export function formatTimeWithDay(min) {
   return { text: p.text, dayOffset: p.dayOffset, suffix: p.dayOffset > 0 ? `+${p.dayOffset}일` : '', crossesMidnight: p.crossesMidnight };
 }
 
+/** 직접 입력한 종료 시각(endTime, 'HH:MM')을 분으로 (없으면 null) */
+export function explicitEndMin(stop) {
+  if (!stop || !isValidTime(stop.endTime)) return null;
+  return parseTime(stop.endTime);
+}
+
+/**
+ * 종료 시각(분) 계산.
+ *  · 직접 입력한 endTime 이 있으면 그 시각(시작보다 빠르면 자정을 넘긴 것으로 보고 +1440)
+ *  · 없으면 시작 + 체류(durationMin) 자동 계산
+ *  · 시작 시각(startMin)이 없으면 null
+ */
+export function computeStopEndMin(startMin, stop) {
+  if (startMin == null || !Number.isFinite(startMin)) return null;
+  if (stop && isValidTime(stop.endTime)) {
+    let e = parseTime(stop.endTime);
+    while (e < startMin) e += 1440;
+    return e;
+  }
+  const d = Number(stop && stop.durationMin);
+  return startMin + (Number.isFinite(d) ? d : 0);
+}
+
+/**
+ * 체류 시간(분). 시작·종료 시각이 모두 직접 입력돼 있으면 '종료 − 시작'(자정 넘김 허용),
+ * 아니면 durationMin. 일정표·시간 기둥·자동 밀기가 모두 같은 기준을 쓰도록 여기서 통일한다.
+ */
+export function effectiveDurationMin(stop) {
+  if (stop && isValidTime(stop.startTime) && isValidTime(stop.endTime)) {
+    const s = parseTime(stop.startTime);
+    let e = parseTime(stop.endTime);
+    if (e < s) e += 1440;
+    return e - s;
+  }
+  const d = Number(stop && stop.durationMin);
+  return Number.isFinite(d) ? d : 0;
+}
+
 export function formatDuration(min) {
   if (min == null || !Number.isFinite(min)) return '';
   const sign = min < 0 ? '-' : '';
@@ -251,7 +289,8 @@ export function computeItinerary(stops, legLookup = () => null) {
 
     const straightM = prev ? haversineMeters(prev.stop.lat, prev.stop.lng, stop.lat, stop.lng) : null;
 
-    const duration = Number(stop.durationMin) || 0;
+    // 체류 시간: 시작·종료 시각이 모두 있으면 종료−시작, 아니면 durationMin
+    const duration = effectiveDurationMin(stop);
     // 여유(buffer)는 "앞 장소를 마친 뒤 다음 장소로 넘어가기 전의 여유"로 앞 장소 값 사용
     const bufferBefore = prev ? (Number(prev.stop.bufferMin) || 0) : 0;
 
@@ -262,7 +301,7 @@ export function computeItinerary(stops, legLookup = () => null) {
     let arriveFromPrevMin = null;
     if (prev) {
       if (prev.startMin != null && !travelUnknown) {
-        arriveFromPrevMin = prev.startMin + (Number(prev.stop.durationMin) || 0) + travelMin + bufferBefore;
+        arriveFromPrevMin = prev.startMin + effectiveDurationMin(prev.stop) + travelMin + bufferBefore;
       }
     }
 
@@ -283,6 +322,9 @@ export function computeItinerary(stops, legLookup = () => null) {
           // 고정 예약은 지연 폭을 그대로 경고로 남긴다 (예: "30분 지연 경고")
         } else if (!stop.fixed && conflict && conflict.type === 'delay') {
           conflict = { ...conflict, type: 'pushed', message: `계획보다 ${conflict.minutes}분 밀림` };
+        } else if (!stop.fixed && conflict && conflict.type === 'tight' && conflict.minutes === 0) {
+          // 자동 밀기 등으로 '도착 예상 = 시작 시각'에 딱 맞춘 유동 일정은 촉박 경고를 띄우지 않는다
+          conflict = { type: 'ok', minutes: 0, message: '여유 0분' };
         }
       } else {
         startMin = fixedStart;

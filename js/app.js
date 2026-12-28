@@ -11,9 +11,10 @@ import {
   formatDateKo, formatDateTimeInTz, nowInTz, isoNow, diffDays, weekdayKo, addDays, computeItinerary,
   departByForRow, isZeroMeterDuplicate, haversineMeters, isValidLat, isValidLng, formatTime, TZ_ABBR,
   travelModeForLegMode, isComputedLegSource, legDurationUsable,
+  explicitEndMin, computeStopEndMin, effectiveDurationMin,
 } from './time.js';
 import { TripStore, computeSettlement, validateImportDoc, UNDO_LIMIT } from './store.js';
-import { buildBaliSeed, buildDemoTrip } from './seed.js';
+import { buildBaliSeed, buildDemoTrip, SEED_VERSION } from './seed.js';
 import * as MapApi from './map.js';
 import {
   MAPS_CONFIG, GOOGLE_MAPS_SITE_RESTRICTION, getGoogleMapsApiKey, setGoogleMapsApiKey,
@@ -149,6 +150,7 @@ function telHref(phone) {
 // ---------- 지도 엔진 (Google Maps 한국어 ↔ 무료 Leaflet 폴백) ----------
 
 let activeMapEngine = null; // 'leaflet' | 'google' | null (현재 캠버스에 마운트된 엔진)
+let mapLoadSeq = 0;         // Google Maps 로드 세대 번호 — 늦게 도착한 이전 결과 무시용
 
 /** 지금 실제로 사용 가능한 Google 지도인가 (키 있음 + 온라인 + 로드 성공 + 인증 오류 없음) */
 function hasGoogleMapActive() {
@@ -167,8 +169,12 @@ function destroyMapEngines() {
 function startGoogleMapsLoad() {
   const key = getGoogleMapsApiKey();
   if (!key || MAPS_CONFIG.defaultProvider === 'leaflet' || !isOnline()) return;
+  const seq = ++mapLoadSeq; // 같은 키 재시도·다른 키 저장이 겹쳐도 이전 로드 결과가 새 상태를 덮지 않게
   ui.mapEngine = { active: 'leaflet', status: 'loading', error: '', code: '' };
+  scheduleRender(); // 첫 렌더부터 'Google Maps 연결 중'을 보여 준다 (Leaflet/OSM 배지로 굳지 않게)
   GMapApi.loadGoogleMaps(key, { language: MAPS_CONFIG.language, region: MAPS_CONFIG.region }).then((res) => {
+    if (seq !== mapLoadSeq) return; // 더 새로운 로드가 시작됐으면 이 결과는 버린다
+    if (res && res.code === 'superseded') return; // 로더가 리셋된 뒤 끝난 이전 요청 — 무시
     if (res && res.ok) {
       ui.mapEngine = { active: 'google', status: 'ready', error: '', code: '' };
       destroyMapEngines();
@@ -189,6 +195,7 @@ function startGoogleMapsLoad() {
 
 /** 키 저장·삭제·온라인 복귀 뒤 엔진 상태를 다시 맞춘다 */
 function refreshMapEngine() {
+  mapLoadSeq += 1; // 진행 중이던 이전 로드는 무효화
   const key = getGoogleMapsApiKey();
   if (!key || MAPS_CONFIG.defaultProvider === 'leaflet' || !isOnline()) {
     ui.mapEngine = { active: 'leaflet', status: 'idle', error: '', code: '' };
@@ -213,9 +220,11 @@ function initMapEngine() {
 function describeMapEngine() {
   const key = getGoogleMapsApiKey();
   const active = hasGoogleMapActive();
+  const loading = ui.mapEngine.status === 'loading';
   return {
     active: active ? 'google' : 'leaflet',
-    label: active ? 'Google Maps 한국어 활성' : '무료 OpenStreetMap 사용 중',
+    loading,
+    label: active ? 'Google Maps 한국어 활성' : loading ? 'Google Maps 연결 중…' : '무료 OpenStreetMap 사용 중',
     status: ui.mapEngine.status,
     error: ui.mapEngine.error,
     code: ui.mapEngine.code,
@@ -789,10 +798,20 @@ function renderPlanView() {
       conflictHtml = `<div class="card-conflict ${cls}">${icon} ${esc(row.conflict.message)}</div>`;
     }
 
+    // v1.4.2: 왼쪽 2줄 시간 기둥 — 위: 시작 시각(진하게), 아래: 종료 시각(직접 입력 endTime 이면 진하게, 자동 계산이면 연하게)
+    const explicitEnd = explicitEndMin(s) != null;
+    const endMin = computeStopEndMin(row.plannedStartMin, s);
+    const endP = endMin != null ? formatTimeWithDay(endMin) : null;
+    const timeCol = !edit ? `<div class="tl-timecol${startP ? '' : ' is-tbd'}${explicitEnd ? ' is-explicit-end' : ''}" data-action="open-time-sheet" data-id="${s.id}" role="button" tabindex="0" aria-label="${esc(s.title)} 시간만 수정" title="${startP ? '눌러서 시간만 수정 (상세 시트 아님)' : '눌러서 시작·종료 시간 입력'}">${startP
+      ? `<span class="tc-start">${esc(startP.text)}</span><span class="tc-end${explicitEnd ? ' is-explicit' : ''}" title="${explicitEnd ? '직접 입력한 종료 시각' : '시작 + 체류 시간으로 자동 계산한 종료 시각'}">${esc(endP ? endP.text : '')}${endP && endP.suffix ? `<small class="tc-dayoff">${esc(endP.suffix)}</small>` : ''}</span>`
+      : '<span class="tc-tbd">미정</span>'}</div>` : '';
+
     parts.push(`
       <div class="${rowCls}">
         <div class="tl-rail"><span class="tl-badge" style="background:${cat.color}">${row.number}</span></div>
-        <div>
+        <div class="tl-main">
+          <div class="tl-cardline">
+          ${timeCol}
           ${!edit ? `<article class="card card-slim${ui.selectedStopId === s.id ? ' is-selected' : ''}" data-action="open-stop" data-id="${s.id}" title="눌러서 상세 보기 (시간·메모·연락처는 상세 시트에서 확인)">
             <div class="card-top">
               <span class="cat-dot" style="background:${cat.color}"></span>
@@ -837,6 +856,7 @@ function renderPlanView() {
               <button class="btn btn-sm btn-danger" data-action="delete-stop" data-id="${s.id}">삭제</button>
             </div>
           </article>`}
+          </div>
         </div>
       </div>`);
     prevStop = it;
@@ -1613,32 +1633,33 @@ function renderShareView() {
       </div>
     </div>`);
 
-  // 4-1) 지도 엔진 설정 (Google Maps 한국어 · 기기별 임시 키)
+  // 4-1) 지도 엔진 설정 (Google Maps 한국어 · 도메인 제한 기본 키 내장 + 기기별 덮어쓰기)
   const ge = describeMapEngine();
+  const hasStoredKey = ge.keySource === 'local';
   parts.push(`
     <div class="panel" id="map-engine-settings">
       <div class="panel-title">🗺 지도 엔진 설정 (Google Maps 한국어)</div>
-      <div class="panel-sub">키가 없으면 지금처럼 무료 OpenStreetMap(Leaflet) 지도를 쓰고, 키를 넣으면 Google Maps(한국어·region=KR)와 Google 장소 검색(Places API New)으로 자동 전환합니다.</div>
+      <div class="panel-sub">도메인 제한(${esc(GOOGLE_MAPS_SITE_RESTRICTION)}) 기본 키가 내장돼 있어 새로고침·다른 기기에서도 바로 Google Maps(한국어·region=KR)로 연결합니다. 기기별 키를 넣으면 이 기기에서만 기본 키를 덮어쓰고, 둘 다 없거나 로드·인증에 실패하면 무료 OpenStreetMap(Leaflet)으로 폴백합니다.</div>
       <div class="map-engine-status">
-        <span class="pill ${ge.active === 'google' ? 'pill-ok' : ge.status === 'error' ? 'pill-warn' : 'pill-muted'}">${esc(ge.label)}</span>
-        ${ge.status === 'loading' ? '<span class="pill pill-blue">Google Maps 불러오는 중…</span>' : ''}
+        <span class="pill ${ge.active === 'google' ? 'pill-ok' : ge.loading ? 'pill-blue' : ge.status === 'error' ? 'pill-warn' : 'pill-muted'}">${esc(ge.label)}</span>
+        ${ge.loading ? '<span class="pill pill-blue">Google Maps 불러오는 중…</span>' : ''}
         ${ge.status === 'error' ? '<span class="pill pill-warn">키 오류 — OpenStreetMap 폴백</span>' : ''}
-        ${ge.keyMasked ? `<span class="pill">이 기기 키 ${esc(ge.keyMasked)}</span>` : ''}
+        ${ge.keyMasked ? `<span class="pill">${hasStoredKey ? '이 기기 키' : '내장 기본 키'} ${esc(ge.keyMasked)}</span>` : ''}
       </div>
       ${ge.status === 'error' && ge.error ? `<div class="notice notice-warn mt-8">${esc(ge.error)}</div>` : ''}
       <div class="notice mt-8">
         Google Cloud 콘솔에서 발급한 키를 <strong>웹사이트 제한</strong> <span class="mono">${esc(GOOGLE_MAPS_SITE_RESTRICTION)}</span> 으로 묶은 뒤 넣어 주세요.
-        키는 <strong>이 기기의 localStorage에만</strong> 임시 저장되고 코드·내보내기(JSON·PDF)·AI 스냅샷·GitHub에는 들어가지 않아요. 입력칸은 <span class="mono">password</span> 가림 처리라 화면 캡처에도 남지 않고, 저장 뒤에는 끝 4자리만 보입니다.
+        기기별 키는 <strong>이 기기의 localStorage에만</strong> 임시 저장되고 코드·내보내기(JSON·PDF)·AI 스냅샷·GitHub에는 들어가지 않아요. 입력칸은 <span class="mono">password</span> 가림 처리라 화면 캡처에도 남지 않고, 저장 뒤에는 끝 4자리만 보입니다.
         사용 설정은 <strong>Maps JavaScript API</strong>·<strong>Places API (New)</strong>만 하고, Google Cloud 에서 할당량·예산 알림을 걸어 두세요.
       </div>
-      <div class="field mt-8"><label>Google Maps API 키 (이 기기 임시 저장 · password 가림)</label>
+      <div class="field mt-8"><label>Google Maps API 키 (이 기기 임시 저장 · password 가림 · 기본 키 덮어쓰기)</label>
         <div class="flex gap-6">
           <input class="input" id="gmaps-key-input" type="password" inputmode="text" autocomplete="off" autocapitalize="off" autocorrect="off" spellcheck="false" placeholder="키를 붙여넣고 저장" aria-label="Google Maps API 키" data-enter="gmaps-key-save">
           <button class="btn btn-sm btn-primary" data-action="gmaps-key-save">저장</button>
-          <button class="btn btn-sm" data-action="gmaps-key-clear" ${isGoogleMapsConfigured() ? '' : 'disabled'}>지우기</button>
+          <button class="btn btn-sm" data-action="gmaps-key-clear" ${hasStoredKey ? '' : 'disabled'}>지우기</button>
         </div>
       </div>
-      <div class="hint mt-8">우선순위: 이 기기 저장 키(localStorage) → js/maps-config.js 기본값(비어 있음). 둘 다 비어 있으면 무료 OpenStreetMap으로 폴백합니다. 상세 정보(영업시간·전화번호·웹사이트·대표 사진)는 검색 결과의 「상세 보기」를 눌렀을 때만 요청합니다.</div>
+      <div class="hint mt-8">우선순위: 이 기기 저장 키(localStorage) → js/maps-config.js 내장 기본 키(도메인 제한) → 둘 다 없거나 실패하면 무료 OpenStreetMap으로 폴백. 상세 정보(영업시간·전화번호·웹사이트·대표 사진)는 검색 결과의 「상세 보기」를 눌렀을 때만 요청합니다.</div>
     </div>`);
 
   // 5) 오프라인 준비·복원 점검
@@ -1675,7 +1696,9 @@ function renderShareView() {
       ${hist.length ? hist.map((h) => `<div class="history-item"><span class="hi-time">${esc(formatDateTimeInTz(h.at, trip.homeTz).slice(5))}</span><span class="grow">${esc(h.summary || h.change || '')}</span><span class="muted nowrap">${esc(store.memberLabel(h.by))}</span></div>`).join('') : '<div class="empty-state">이력이 없습니다.</div>'}
     </div>`);
 
-  // 7) Phase 2 안내 + 데이터 전환
+  // 7) Phase 2 안내 + 기본 일정 전환
+  const tripSeedVer = trip.seedVersion || '';
+  const seedOutdated = tripSeedVer ? tripSeedVer !== SEED_VERSION : trip.tripId === 'trip_bali_draft_001';
   parts.push(`
     <div class="panel">
       <div class="panel-title">🚧 Phase 2 예정 (Supabase 공동 편집) — 지금은 연결 안 됨</div>
@@ -1683,12 +1706,15 @@ function renderShareView() {
       <div class="hint">Phase 1 현재: 항목별 revision은 기기 안에서만 관리 · 온라인 동기화 없음 · 변경 이력·Undo는 이 기기 기록입니다.</div>
     </div>
     <div class="panel">
-      <div class="panel-title">🔄 초기 데이터 전환</div>
-      <div class="panel-sub">현재 데이터는 교체됩니다. 교체 직후 ↶ 되돌리기 1단계로 되돌릴 수 있어요.</div>
+      <div class="panel-title">🔄 기본 일정 불러오기 (발리 1/20~25)</div>
+      <div class="panel-sub">최신 기본 일정은 NOL 발리 일정표(2027-01-20 ~ 01-25 · Day 1~6 · 26곳)입니다. <strong>「새 여행 만들기」는 지금 여행을 그대로 보존</strong>하고 새 여행으로 열어요. 「현재 여행을 교체」는 지금 데이터를 바꾸며, 교체 직후 ↶ 되돌리기 1단계로 되돌릴 수 있어요.</div>
+      ${seedOutdated ? `<div class="notice notice-warn mb-8">지금 여행은 이전 기본 일정으로 저장돼 있어요. <strong>🔄 최신 기본 일정(발리 1/20~25)으로 새 여행 만들기</strong>를 누르면 지금 여행(직접 수정한 내용 포함)은 그대로 두고 새 일정을 새 여행으로 열 수 있어요.</div>` : ''}
       <div class="flex gap-8 flex-wrap">
-        <button class="btn" data-action="load-seed">발리 초안 불러오기 (Day 1·2·4·6)</button>
+        <button class="btn btn-primary" data-action="new-seed-trip">🔄 최신 기본 일정(발리 1/20~25)으로 새 여행 만들기</button>
+        <button class="btn" data-action="load-seed">현재 여행을 발리 일정(1/20~25)으로 교체</button>
         <button class="btn" data-action="load-demo">가상 데모 여행 불러오기 (합성)</button>
       </div>
+      <div class="hint mt-8">지금 여행 시드: ${esc(tripSeedVer || '기록 없음(이전 버전)')} · 최신 시드: ${esc(SEED_VERSION)}</div>
     </div>`);
 
   // 8) 이 기기 잠그기 (조용한 수동 재잠금)
@@ -1724,6 +1750,8 @@ function renderSheet() {
   if (ui.sheet.type === 'trips') { root.innerHTML = renderTripsSheet(); return; }
   // 멤버 관리 시트 (추가·이름 수정·삭제)
   if (ui.sheet.type === 'members') { root.innerHTML = renderMembersSheet(); return; }
+  // 시간 전용 미니 시트 (시작·종료·체류 칩·고정·뒤 유동 일정 밀기) — 상세 시트와 분리
+  if (ui.sheet.type === 'time') { root.innerHTML = renderTimeSheet(); return; }
 
   // 새 메모
   if (ui.sheet.isNewNote) {
@@ -1917,12 +1945,82 @@ function renderMembersSheet() {
     </div>`;
 }
 
+/** 시간 전용 미니 시트의 입력값을 ui.sheet.draft 로 옮긴다 (칩·토글·저장 직전에 호출) */
+function syncTimeDraft(sh) {
+  if (!sh || sh.type !== 'time' || !sh.draft) return;
+  const s = document.getElementById('ts-start');
+  const e = document.getElementById('ts-end');
+  if (s) sh.draft.start = String(s.value || '').trim();
+  if (e) sh.draft.end = String(e.value || '').trim();
+  const p = document.getElementById('ts-push');
+  if (p) sh.draft.push = !!p.checked;
+}
+
+/** 시간 전용 미니 팝업 — 시작·종료 시각, 체류 퀵 칩, 🔒 시각 고정, 뒤 유동 일정 자동 밀기 */
+function renderTimeSheet() {
+  const sh = ui.sheet;
+  const stop = store.getStop(sh.stopId);
+  if (!stop || stop.type === 'note') { ui.sheet = null; return ''; }
+  const d = sh.draft || {};
+  const day = store.getDay(stop.dayId);
+  const tzAbbr = TZ_ABBR[store.getTrip().localTz] || '';
+  const CHIPS = [30, 60, 90, 120, 180];
+  const startMin = isValidTime(d.start) ? parseTime(d.start) : null;
+  let previewEnd = null;
+  if (startMin != null) {
+    if (isValidTime(d.end)) {
+      previewEnd = parseTime(d.end);
+      if (previewEnd < startMin) previewEnd += 1440;
+    } else {
+      previewEnd = startMin + (Number(d.durationMin) || 0);
+    }
+  }
+  const durText = startMin != null && previewEnd != null ? formatDuration(previewEnd - startMin) : formatDuration(d.durationMin);
+  const endText = previewEnd != null ? `${formatTime(previewEnd)}${previewEnd >= 1440 ? ' +1일' : ''}` : '—';
+  return `
+    <div class="sheet sheet-time" role="dialog" aria-modal="true" aria-label="시간만 수정">
+      <div class="sheet-head">
+        <div class="sheet-title">⏰ 시간만 수정 <span class="hint">· ${esc(stop.title)}</span></div>
+        <button class="icon-btn" data-action="sheet-close">닫기 ✕</button>
+      </div>
+      <div class="sheet-body">
+        <div class="hint mb-8">${day ? `Day ${day.dayNum} · ${esc(formatDateKo(day.date))} · ` : ''}현지 시각(${esc(tzAbbr)}) 기준 · 이 팝업은 시간만 바꾸고, 장소 정보는 카드를 눌러 열어요.</div>
+        <div class="field-row">
+          <div class="field"><label for="ts-start">시작 시각</label><input class="input" type="time" id="ts-start" value="${esc(d.start || '')}" data-change="time-start"></div>
+          <div class="field"><label for="ts-end">종료 시각 <span class="hint">(비우면 체류로 자동)</span></label><input class="input" type="time" id="ts-end" value="${esc(d.end || '')}" data-change="time-end"></div>
+        </div>
+        <div class="hint mt-4">종료 예정 <strong>${esc(endText)}</strong> · 체류 ${esc(durText)}${isValidTime(d.end) ? ' · 종료 시각 직접 입력됨' : ''}</div>
+        <div class="field mt-8"><label>체류 시간 퀵 칩 (누르면 종료 시각 자동 갱신)</label>
+          <div class="time-chips">
+            ${CHIPS.map((m) => `<button class="time-chip${Number(d.durationMin) === m ? ' is-active' : ''}" data-action="time-chip" data-min="${m}">${m}분</button>`).join('')}
+          </div>
+        </div>
+        <div class="field mt-8"><label>고정</label>
+          <button class="chip-toggle${d.fixed ? ' is-on' : ''}" data-action="time-toggle-fixed" aria-pressed="${d.fixed ? 'true' : 'false'}">${d.fixed ? '🔒 시각 고정' : '🔓 시각 고정'}</button>
+          <span class="hint">고정하면 이 시각은 뒤 일정 자동 밀기에서도 그대로 유지돼요.</span>
+        </div>
+        <div class="field mt-8">
+          <label class="checkbox-row"><input type="checkbox" id="ts-push" data-change="time-push" ${d.push ? 'checked' : ''}> 뒤의 유동 일정 시간 자동 밀기</label>
+          <div class="hint">저장하면 이 장소 종료 + 이동시간 + 여유 기준으로 뒤따르는 유동 일정의 시작 시각만 다시 맞춰요. 🔒 고정 일정은 그대로 두고, 저장 후 ↶ 되돌리기 1단계로 완래되돌릴 수 있어요.</div>
+        </div>
+      </div>
+      <div class="sheet-foot">
+        <button class="btn btn-primary" data-action="time-save">저장</button>
+        <button class="btn" data-action="sheet-close">취소</button>
+      </div>
+    </div>`;
+}
+
 function renderStopInfoView(stop, day) {
   const pb = stop.planB || {};
   const hasPb = pb.title || pb.memo || pb.lat != null;
   const gmapUri = safeHttpUrl(stop.googleMapsURI);
   const webUri = safeHttpUrl(stop.websiteUri);
   const phoneHref = telHref(stop.phone);
+  const explicitEnd = explicitEndMin(stop) != null;
+  const startMin = isValidTime(stop.startTime) ? parseTime(stop.startTime) : null;
+  const endMin = computeStopEndMin(startMin, stop);
+  const endText = endMin != null ? `${formatTime(endMin)}${endMin >= 1440 ? ' +1일' : ''}${explicitEnd ? ' (직접 입력)' : ' (시작 + 체류 자동)'}` : '—';
   const ratingBits = stop.googleRating != null
     ? `★ ${Number(stop.googleRating).toFixed(1)}${stop.googleRatingCount != null ? ` · 리뷰 ${Number(stop.googleRatingCount).toLocaleString('ko-KR')}` : ''}`
     : '';
@@ -1931,7 +2029,8 @@ function renderStopInfoView(stop, day) {
       <dt>카테고리</dt><dd>${(CATS[stop.cat] || CATS.etc).icon} ${esc((CATS[stop.cat] || CATS.etc).label)}</dd>
       <dt>일차</dt><dd>${day ? `Day ${day.dayNum} · ${esc(formatDateKo(day.date))}` : '—'}</dd>
       <dt>시작 시각</dt><dd>${stop.startTime ? `${esc(stop.startTime)} (현지)` : '미정'} · ${stop.fixed ? '🔒 고정 예약' : '유동'}</dd>
-      <dt>체류 / 여유</dt><dd>${esc(formatDuration(stop.durationMin))} / ${esc(formatDuration(stop.bufferMin))}</dd>
+      <dt>종료 시각</dt><dd>${esc(endText)}</dd>
+      <dt>체류 / 여유</dt><dd>${esc(formatDuration(effectiveDurationMin(stop)))} / ${esc(formatDuration(stop.bufferMin))}</dd>
       <dt>주소</dt><dd>${stop.address ? esc(stop.address) : '—'}</dd>
       <dt>좌표</dt><dd>${stop.lat != null && stop.lng != null ? `${esc(String(stop.lat))}, ${esc(String(stop.lng))}` : '— (지도 핀·좌표 직접 입력 가능)'}</dd>
       <dt>예약 상태</dt><dd>${stop.bookingStatus ? `<span class="pill ${bookingPillClass(stop.bookingStatus)}">${esc(stop.bookingStatus)}</span>` : '—'}</dd>
@@ -1964,6 +2063,7 @@ function renderStopInfoEdit(stop) {
       <div class="field"><label>카테고리</label><select class="select" id="si-cat">${CAT_ORDER.map((c) => `<option value="${c}"${c === stop.cat ? ' selected' : ''}>${CATS[c].icon} ${CATS[c].label}</option>`).join('')}</select></div>
       <div class="field"><label>시작 시각 (현지 ${esc(TZ_ABBR[store.getTrip().localTz] || '')})</label><input class="input" type="time" id="si-start" value="${esc(stop.startTime || '')}"></div>
     </div>
+    <div class="field"><label>종료 시각 (비우면 체류로 자동 계산 · 입력하면 체류 = 종료 − 시작)</label><input class="input" type="time" id="si-end" value="${esc(stop.endTime || '')}"></div>
     <div class="field-row-3">
       <div class="field"><label>체류(분)</label><input class="input" type="number" id="si-dur" min="0" max="1440" value="${esc(String(stop.durationMin ?? 30))}"></div>
       <div class="field"><label>여유(분)</label><input class="input" type="number" id="si-buf" min="0" max="1440" value="${esc(String(stop.bufferMin ?? 10))}"></div>
@@ -2443,7 +2543,14 @@ const actions = {
     clearGoogleMapsApiKey();
     ui.mapEngine = { active: 'leaflet', status: 'idle', error: '', code: '' };
     destroyMapEngines();
-    toast('Google Maps 키를 지웠어요. 무료 OpenStreetMap 지도로 표시합니다.');
+    if (getGoogleMapsApiKey()) {
+      // 기본 키가 내장돼 있으면 기기 키만 지우고 기본 키로 다시 연결한다
+      GMapApi.resetGoogleMapsLoader();
+      toast('기기 저장 키를 지웠어요. 기본 Google Maps 키로 표시합니다.', 'ok');
+      refreshMapEngine();
+    } else {
+      toast('Google Maps 키를 지웠어요. 무료 OpenStreetMap 지도로 표시합니다.');
+    }
   },
   'gmap-info-detail': (el) => {
     GMapApi.closeGoogleInfoWindow();
@@ -2816,6 +2923,77 @@ const actions = {
     openStopSheet(el.dataset.id, 'info');
   },
 
+  // ---------- v1.4.2: 2줄 시간 기둥 → 시간 전용 미니 시트 ----------
+  'open-time-sheet': (el, e) => {
+    if (e && typeof e.stopPropagation === 'function') e.stopPropagation(); // 카드 클릭(상세 시트)과 확실히 분리
+    const stop = store.getStop(el.dataset.id);
+    if (!stop || stop.type === 'note') return;
+    ui.sheet = {
+      type: 'time',
+      stopId: stop.id,
+      draft: {
+        start: stop.startTime || '',
+        end: stop.endTime || '',
+        durationMin: Number.isFinite(Number(stop.durationMin)) ? Number(stop.durationMin) : 30,
+        fixed: !!stop.fixed,
+        push: true,
+      },
+    };
+  },
+
+  'time-chip': (el) => {
+    const sh = ui.sheet;
+    if (!sh || sh.type !== 'time') return;
+    syncTimeDraft(sh);
+    const m = Number(el.dataset.min);
+    if (!Number.isFinite(m) || m <= 0) return;
+    sh.draft.durationMin = m;
+    if (isValidTime(sh.draft.start)) {
+      sh.draft.end = formatTime(parseTime(sh.draft.start) + m);
+      if (isValidTime(sh.draft.end)) toast(`${m}분 — 종료 시각을 ${sh.draft.end}로 맞췄어요.`, 'ok', 1600);
+    }
+  },
+
+  'time-toggle-fixed': () => {
+    const sh = ui.sheet;
+    if (!sh || sh.type !== 'time') return;
+    syncTimeDraft(sh);
+    sh.draft.fixed = !sh.draft.fixed;
+  },
+
+  'time-save': async () => {
+    const sh = ui.sheet;
+    if (!sh || sh.type !== 'time') return;
+    syncTimeDraft(sh);
+    const cur = store.getStop(sh.stopId);
+    if (!cur) return;
+    const start = String(sh.draft.start || '').trim();
+    const end = String(sh.draft.end || '').trim();
+    if (start && !isValidTime(start)) { toast('시작 시각은 HH:MM 형식이어야 해요.', 'warn'); return; }
+    if (end && !isValidTime(end)) { toast('종료 시각은 HH:MM 형식이어야 해요.', 'warn'); return; }
+    if (end && !start) { toast('종료 시각을 쓰려면 시작 시각도 입력해 주세요.', 'warn'); return; }
+    let durationMin = Number.isFinite(Number(sh.draft.durationMin)) ? Math.round(Number(sh.draft.durationMin)) : (Number(cur.durationMin) || 30);
+    let endTime = '';
+    if (start && end) {
+      const sMin = parseTime(start);
+      let eMin = parseTime(end);
+      if (eMin < sMin) eMin += 1440;
+      durationMin = eMin - sMin;
+      endTime = end;
+    }
+    const pushFollowing = !!sh.draft.push && !!start;
+    const res = await store.saveStopTime(cur.id, { startTime: start, endTime, durationMin, fixed: !!sh.draft.fixed }, {
+      pushFollowing,
+      label: pushFollowing ? '시간 수정 · 뒤 일정 밀기' : '시간 수정',
+    });
+    ui.sheet = null;
+    const n = res.pushed.length;
+    if (n && res.stoppedAt) toast(`시간을 저장했어요. 뒤 유동 일정 ${n}곳을 밀었고, 이동시간 미확인 구간(${res.stoppedAt}) 앞에서 멈췄어요.`, 'ok', 4200);
+    else if (n) toast(`시간을 저장했어요. 뒤 유동 일정 ${n}곳을 자동으로 밀었어요.`, 'ok', 3600);
+    else if (pushFollowing && res.stoppedAt) toast('시간을 저장했어요. 바로 뒤 구간의 이동시간이 미확인이라 뒤 일정은 밀지 않았어요.', 'warn', 3800);
+    else toast('시간을 저장했어요.', 'ok');
+  },
+
   'sheet-close': () => { ui.sheet = null; },
 
   'sheet-tab': (el) => {
@@ -2836,6 +3014,9 @@ const actions = {
     if (!title) { toast('장소 이름을 비울 수 없어요.', 'warn'); return; }
     const startTime = val('#si-start').trim();
     if (startTime && !isValidTime(startTime)) { toast('시작 시각 형식이 올바르지 않아요.', 'warn'); return; }
+    const endTime = val('#si-end').trim();
+    if (endTime && !isValidTime(endTime)) { toast('종료 시각 형식이 올바르지 않아요.', 'warn'); return; }
+    if (endTime && !startTime) { toast('종료 시각을 쓰려면 시작 시각도 입력해 주세요.', 'warn'); return; }
     const latStr = val('#si-lat').trim();
     const lngStr = val('#si-lng').trim();
     let lat = null; let lng = null;
@@ -2849,9 +3030,16 @@ const actions = {
     const urlOk = (u) => !u || /^https?:\/\/\S+$/i.test(u);
     if (!urlOk(wa) || !urlOk(klook) || !urlOk(website)) { toast('왓츠앱·클룩·웹사이트 링크는 https:// 로 시작해야 해요.', 'warn'); return; }
     const numOr = (v, d) => { const n = Number(v); return Number.isFinite(n) && n >= 0 && n <= 1440 ? Math.round(n) : d; };
+    let durationMin = numOr(val('#si-dur'), cur.durationMin ?? 30);
+    if (startTime && endTime) {
+      const sMin = parseTime(startTime);
+      let eMin = parseTime(endTime);
+      if (eMin < sMin) eMin += 1440;
+      durationMin = eMin - sMin;
+    }
     await store.patchStop(id, {
-      title, cat: val('#si-cat'), startTime, fixed: checked('#si-fixed'),
-      durationMin: numOr(val('#si-dur'), cur.durationMin ?? 30), bufferMin: numOr(val('#si-buf'), cur.bufferMin ?? 10),
+      title, cat: val('#si-cat'), startTime, endTime: startTime ? endTime : '', fixed: checked('#si-fixed'),
+      durationMin, bufferMin: numOr(val('#si-buf'), cur.bufferMin ?? 10),
       address: val('#si-address').trim(), lat, lng,
       bookingStatus: val('#si-bstatus'), vendorContact: val('#si-vendor').trim(),
       whatsappUrl: wa, klookUrl: klook, hoursNote: val('#si-hours').trim(),
@@ -3295,9 +3483,21 @@ const actions = {
   },
   'load-seed': () => {
     openConfirm({
-      title: '발리 초안 불러오기', confirmLabel: '불러오기', danger: true,
-      message: '현재 데이터를 발리 초안(7일 틀 · Day 1·2·4·6)으로 교체합니다.\n되돌리기 1단계로 복구할 수 있어요.',
-      onConfirm: async () => { const r = await store.importDoc(buildBaliSeed(), { label: '발리 초안 불러오기' }); ui.dayId = null; ui.variantView = {}; ui.sheet = null; toast(r.ok ? '발리 초안을 불러왔어요.' : r.errors.join(' / '), r.ok ? 'ok' : 'danger'); },
+      title: '발리 일정(1/20~25)으로 현재 여행 교체', confirmLabel: '교체', danger: true,
+      message: '현재 여행의 데이터를 NOL 발리 일정표(2027-01-20 ~ 01-25 · Day 1~6 · 26곳)로 교체합니다.\n지금 여행을 보존하려면 취소하고 「🔄 최신 기본 일정으로 새 여행 만들기」를 쓰세요. 되돌리기 1단계로 복구할 수 있어요.',
+      onConfirm: async () => { const r = await store.importDoc(buildBaliSeed(), { label: '발리 일정 불러오기' }); ui.dayId = null; ui.variantView = {}; ui.sheet = null; toast(r.ok ? '발리 일정을 불러왔어요.' : r.errors.join(' / '), r.ok ? 'ok' : 'danger'); },
+    });
+  },
+  'new-seed-trip': () => {
+    openConfirm({
+      title: '최신 기본 일정으로 새 여행 만들기', confirmLabel: '새 여행 만들기',
+      message: '지금 여행은 그대로 보존되고, NOL 발리 일정표(2027-01-20 ~ 01-25 · Day 1~6 · 26곳) 최신 기본 일정을 새 여행으로 추가해 엽니다.\n기존 여행은 상단 여행 이름 칩 → 여행 목록에서 언제든다시 전환할 수 있어요.',
+      onConfirm: async () => {
+        await store.createTripFromSeed(buildBaliSeed(), { label: '최신 기본 일정으로 새 여행 만들기' });
+        ui.dayId = null; ui.variantView = {}; ui.sheet = null; ui.selectedStopId = null;
+        ui.editMode = false; ui.mobileMapOpen = false; ui.view = 'plan';
+        toast('최신 기본 일정으로 새 여행을 열었어요. 기존 여행은 여행 목록에 그대로 있어요.', 'ok', 4200);
+      },
     });
   },
   'load-demo': () => {
@@ -3317,6 +3517,19 @@ const changeHandlers = {
     store.setMe(ui.me);
     saveUI();
     toast(`기록자: ${store.memberLabel(ui.me)}`, 'ok');
+  },
+  // 시간 전용 시트 입력값 임시 저장 (부모 요소 재렌더 후에도 유지)
+  'time-start': (el) => {
+    const sh = ui.sheet;
+    if (sh && sh.type === 'time' && sh.draft) sh.draft.start = String(el.value || '').trim();
+  },
+  'time-end': (el) => {
+    const sh = ui.sheet;
+    if (sh && sh.type === 'time' && sh.draft) sh.draft.end = String(el.value || '').trim();
+  },
+  'time-push': (el) => {
+    const sh = ui.sheet;
+    if (sh && sh.type === 'time' && sh.draft) sh.draft.push = !!el.checked;
   },
   'edit-day-label': async (el) => {
     await store.updateDay(el.dataset.day, { label: el.value.trim().slice(0, 60) }, { label: '일차 제목 수정' });
@@ -3654,6 +3867,8 @@ async function enterApp() {
   if (appStarted) {
     setAppVisible(true);
     render();
+    // 잠금 해제 후 재진입: Idle 상태(예: 첫 진입이 오프라인이었던 경우)면 지도 엔진 연결을 다시 시도
+    if (getGoogleMapsApiKey() && !hasGoogleMapActive() && ui.mapEngine.status === 'idle') refreshMapEngine();
     return;
   }
   appStarted = true;
@@ -3699,10 +3914,12 @@ async function boot() {
     if (window.innerWidth >= 860 && ui.mobileMapOpen) { ui.mobileMapOpen = false; render(); }
   });
 
+  // 지도 엔진을 첫 렌더보다 먼저 시작 — 로딩 중에도 첫 화면부터 'Google Maps 연결 중'으로 보이고,
+  // 준비되면 scheduleRender 로 바로 Google 지도로 재마운트된다 (첫 화면이 Leaflet으로 굳지 않게).
+  initMapEngine();
   setAppVisible(true);
   render();
   registerSW();
-  initMapEngine();
 
   // 현지 시계 갱신 (30초)
   setInterval(() => {

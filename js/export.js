@@ -10,7 +10,7 @@
 import { SCHEMA_VERSION, CATS, LEG_MODES } from './schema.js';
 import {
   computeItinerary, formatDateKo, formatMonthDay, formatTimeWithDay, formatDuration,
-  formatDistance, formatDateTimeInTz, nowInTz, tzAbbr, addDays,
+  formatDistance, formatDateTimeInTz, nowInTz, tzAbbr, addDays, effectiveDurationMin,
 } from './time.js';
 import { computeSettlement } from './store.js';
 
@@ -138,7 +138,7 @@ export function buildPrintHTML(store, opts = {}) {
         const timeBits = [];
         if (startP) timeBits.push(`시작 ${startP.text}${startP.suffix ? ` ${startP.suffix}` : ''} ${localAbbr}`);
         else timeBits.push('시작 시각 미정');
-        if (s.durationMin != null) timeBits.push(`체류 ${formatDuration(s.durationMin)}`);
+        if (s.durationMin != null) timeBits.push(`체류 ${formatDuration(effectiveDurationMin(s))}`);
         if (arriveP) timeBits.push(`도착 예상 ${arriveP.text}${arriveP.suffix ? ` ${arriveP.suffix}` : ''}`);
         else if (r.startMin != null) timeBits.push('도착 예상 미확인(이동시간)');
         if (r.conflict && (r.conflict.type === 'delay' || r.conflict.type === 'tight')) timeBits.push(`⚠ ${r.conflict.message}`);
@@ -245,7 +245,7 @@ export function buildICS(store, { includeMemos = false, now = new Date() } = {})
     for (const r of rows) {
       const s = r.stop;
       if (r.plannedStartMin == null) { skipped += 1; continue; }
-      const dur = Number(s.durationMin) > 0 ? Number(s.durationMin) : 30;
+      const dur = effectiveDurationMin(s) > 0 ? effectiveDurationMin(s) : 30;
       const startStr = icsDateTime(day.date, r.plannedStartMin);
       const endStr = icsDateTime(day.date, r.plannedStartMin + dur);
       const descParts = [];

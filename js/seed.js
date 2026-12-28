@@ -1,13 +1,18 @@
 // js/seed.js — 초기 초안 데이터 (실명·예약번호 없음, 검증된 공개 좌표만 사용)
 //
-// · 발리 초안: 7일 틀(2027-01-20 ~ 2027-01-26) + Day 1·2·4·6 초안 (Day 3·5·7 은 미입력)
+// · 발리 일정: NOL(야놀자) 여행 일정 PDF(2027.01.20 ~ 01.25, 5박 6일) 기준 Day 1~6 28곳
+//   (Day 1은 기존 공항 도착 → 숙소 동선 유지 + 항공편 BX569 17:05 출국, Day 6 끝에 귀국편 BX570 2027-01-26(화) 00:05 출발 고정 추가)
+//   (Day 6 하단 미지정 메모 "남부투어.띠르따..."는 메모로 보존)
 // · 회원은 personId(m1~m4) + 일반 라벨만 사용
-// · 귀국일은 확정하지 않음: endDateStatus / returnDateStatus 로 "미확인" 표시
+// · 시각은 PDF에 없어 대부분 미정('') — 사용자가 시간 기둥/시간 팝업에서 채운다
 // · 가상 데모 여행(제주 3일, 전부 합성) 별도 제공 — 공개 예제·화면 시연용
 
 import { SCHEMA_VERSION, DEFAULT_ROUNDING_RULE } from './schema.js';
 
 const SEED_AT = '2026-12-28T00:00:00+09:00';
+
+/** 시드 버전 — 기본 일정 내용이 바뀌면 올린다. 기존 기기 여행은 덮어쓰지 않고 "새 여행 만들기" 안내에만 쓴다. */
+export const SEED_VERSION = 'bali-2027-01-20~25-nol-v1';
 
 function stop(id, over) {
   return {
@@ -23,6 +28,7 @@ function stop(id, over) {
     cat: 'etc',
     fixed: false,
     startTime: '',
+    endTime: '',
     durationMin: 30,
     bufferMin: 10,
     lat: null,
@@ -60,16 +66,32 @@ function day(id, dayNum, date, label, variantId = `var_${dayNum}a`, extraVariant
   };
 }
 
-// 검증 좌표 (DEV_PLAN v1.1 §11 — Google Maps 조회 기준)
+// 검증 좌표 (기존 DEV_PLAN v1.1 §11 검증값 유지 + 2026-12-28 Google Maps 장소 조회로 확인한 신규 장소)
 export const VERIFIED_COORDS = Object.freeze({
   AIRPORT_DPS: { lat: -8.748061, lng: 115.1675 }, // 응우라라이 국제공항 (위키백과 좌표 08°44′53″S 115°10′03″E)
   KAJANE_MUA: { lat: -8.512519, lng: 115.260856 },
-  BLUE_LAGOON: { lat: -8.529851, lng: 115.513103 },
-  GOA_LAWAH: { lat: -8.552141, lng: 115.467763 },
-  GOA_GAJAH: { lat: -8.523438, lng: 115.287157 },
   PISON_UBUD: { lat: -8.518258, lng: 115.263664 },
   VILLA_AURAYA: { lat: -8.674466, lng: 115.160299 },
   SEMINYAK_BEACH: { lat: -8.692012, lng: 115.157884 },
+  // --- NOL 일정표(1/20~25) 신규 확인 ---
+  MONKEY_FOREST: { lat: -8.5193727, lng: 115.2606299 },   // Sacred Monkey Forest Sanctuary
+  COCO_SUPERMARKET: { lat: -8.5180189, lng: 115.2638369 }, // Coco Supermarket (Jl. Hanoman)
+  UBUD_PALACE: { lat: -8.5065977, lng: 115.2625884 },      // 우붓 왕궁 (Ubud Palace)
+  UBUD_MARKET: { lat: -8.507224, lng: 115.2627889 },       // Ubud Art Market
+  ARTE_UBUD: { lat: -8.5076425, lng: 115.2650839 },        // ARTE Italian Restaurant | Ubud
+  BALI_BIRD_PARK: { lat: -8.5996431, lng: 115.2520569 },   // 발리 새 공원 (Bali Bird Park)
+  PUTRI_UBUD_SPA3: { lat: -8.5141548, lng: 115.2572321 },  // Putri Ubud Spa 3
+  WARUNG_BU_RUS: { lat: -8.5050264, lng: 115.2629868 },    // 와룽 마칸 부 루스 (Warung Makan Bu Rus)
+  KELIA_SPA: { lat: -8.6741276, lng: 115.1564598 },        // Kelia Spa (Seminyak)
+  SANUR_MEDICAL: { lat: -8.6959956, lng: 115.2589237 },    // Sanur Medical Clinic
+  WARUNG_NIA: { lat: -8.686033, lng: 115.1566185 },        // Warung Nia Balinese Food & Pork Ribs
+  SEMINYAK_VILLAGE: { lat: -8.6833565, lng: 115.157134 },  // 스미냑 빌리지 (Seminyak Village)
+  BINTANG_SEMINYAK: { lat: -8.6941644, lng: 115.1677442 }, // Bintang Supermarket Seminyak
+  JASMINE_SPA_KUTA: { lat: -8.737237, lng: 115.180015 },   // Jasmine Aromatic House (Jl. Bypass Ngurah Rai, Tuban) — "재스민 스파" 매칭 추정
+  // --- 이전 시드(블루 라군 동선) 잔여 검증값 — 일정에는 더 이상 쓰지 않음 ---
+  BLUE_LAGOON: { lat: -8.529851, lng: 115.513103 },
+  GOA_LAWAH: { lat: -8.552141, lng: 115.467763 },
+  GOA_GAJAH: { lat: -8.523438, lng: 115.287157 },
 });
 
 const MEMBERS = [
@@ -79,24 +101,34 @@ const MEMBERS = [
   { personId: 'm4', label: '멤버 4', role: 'viewer' },
 ];
 
-/** 발리 7일 초안 전체 문서 (v1.1 스키마) */
+const KAJANE_ADDR = 'Jl. Monkey Forest No.20, Ubud, Gianyar, Bali';
+
+/** 발리 6일 일정 전체 문서 (v1.1 스키마 · NOL 일정표 2027-01-20 ~ 01-25) */
 export function buildBaliSeed() {
   const C = VERIFIED_COORDS;
 
   const days = [
-    day('day_1', 1, '2027-01-20', '우붓 도착'),
-    day('day_2', 2, '2027-01-21', '블루 라군 · 고아 라와 · 우붓'),
-    day('day_3', 3, '2027-01-22', ''),
-    day('day_4', 4, '2027-01-23', '스미냑 이동'),
-    day('day_5', 5, '2027-01-24', ''),
-    day('day_6', 6, '2027-01-25', '스미냑 해변'),
-    day('day_7', 7, '2027-01-26', ''),
+    day('day_1', 1, '2027-01-20', '우붓 도착 · BX569 17:05 출국'),
+    day('day_2', 2, '2027-01-21', '몽키 포레스트 · 우붓 왕궁 · 시장'),
+    day('day_3', 3, '2027-01-22', '발리 새 공원 · 우붓 스파'),
+    day('day_4', 4, '2027-01-23', '스미냑 이동 · Kelia Spa · Sanur Medical'),
+    day('day_5', 5, '2027-01-24', '와룽 니아 · 스미냑 빌리지'),
+    day('day_6', 6, '2027-01-25', '재스민 스파 · 공항 · BX570 00:05 귀국'),
   ];
 
   const stops = [
-    // ---------- Day 1 · 1.20(수) ----------
-    stop('stop_1_1', {
+    // ---------- Day 1 · 1.20(수) · 항공편 BX569 출국 → 공항 도착 → 숙소 ----------
+    stop('stop_1_0', {
       dayId: 'day_1', variantId: 'var_1a', order: 1,
+      title: 'BX569 에어부산 출국 (17:05 출발)', cat: 'move', fixed: true, startTime: '17:05',
+      durationMin: 60, bufferMin: 30,
+      lat: null, lng: null,
+      address: '',
+      bookingStatus: '바우처 대조 필요(미확인)',
+      memo: '에어부산 BX569 · 2027-01-20(수) 17:05 출발 — 사용자가 준 항공권 정보 그대로. 출발지 공항·도착 시각은 아직 확인되지 않아 비워 둠(추측하지 않음). 체류 60분은 임시값 — 도착 시각을 확인하면 조정하세요.',
+    }),
+    stop('stop_1_1', {
+      dayId: 'day_1', variantId: 'var_1a', order: 2,
       title: '응우라라이 공항 도착', cat: 'move', fixed: false, startTime: '',
       durationMin: 60, bufferMin: 30,
       lat: C.AIRPORT_DPS.lat, lng: C.AIRPORT_DPS.lng,
@@ -105,121 +137,242 @@ export function buildBaliSeed() {
       memo: '항공편 도착 시각과 입국 소요 시간은 예약 바우처 대조 필요(미확인). 도착 시각을 입력하면 뒤 일정 계산이 정확해집니다.',
     }),
     stop('stop_1_2', {
-      dayId: 'day_1', variantId: 'var_1a', order: 2,
-      title: '카자네 무아 (숙소)', cat: 'stay', fixed: true, startTime: '14:00',
+      dayId: 'day_1', variantId: 'var_1a', order: 3,
+      title: '카자네 무아 (숙소)', cat: 'stay', fixed: false, startTime: '',
       durationMin: 30, bufferMin: 15,
       lat: C.KAJANE_MUA.lat, lng: C.KAJANE_MUA.lng,
-      address: 'Ubud, Gianyar, Bali (상세 주소는 바우처 대조 필요)',
+      address: KAJANE_ADDR,
       bookingStatus: '바우처 대조 필요(미확인)',
-      memo: '호텔 셔틀 무료(메모) — 셔틀 조건(무료 구간·시간대)과 체크인 시각은 예약 바우처 대조 필요(미확인).',
-      hoursNote: '체크인 14:00 기준(가정) · 24시간 프런트 여부 미확인',
+      memo: '호텔 셔틀 무료(메모) — 셔틀 조건(무료 구간·시간대)과 체크인 시각은 예약 바우처 대조 필요(미확인). BX569가 17:05 출발이라 발리 도착·체크인은 늦은 밤이 될 수 있음(도착 시각 미확인).',
+      hoursNote: '체크인 시각 미정 — 항공편 도착 후 바우처 대조 필요 · 24시간 프런트 여부 미확인',
       aiHighlights: '',
     }),
 
-    // ---------- Day 2 · 1.21(목) ----------
+    // ---------- Day 2 · 1.21(목) · NOL 일정표 1~8 ----------
     stop('stop_2_1', {
       dayId: 'day_2', variantId: 'var_2a', order: 1,
-      title: '카자네 무아 출발', cat: 'stay', fixed: false, startTime: '09:00',
-      durationMin: 10, bufferMin: 10,
+      title: '카자네 무아 빌라', cat: 'stay', fixed: false, startTime: '',
+      durationMin: 30, bufferMin: 15,
       lat: C.KAJANE_MUA.lat, lng: C.KAJANE_MUA.lng,
-      address: 'Ubud, Gianyar, Bali (상세 주소는 바우처 대조 필요)',
-      memo: '출발 시각은 임시 가정 — 아래 이동시간(차량 경로 조회 또는 직접 입력)을 넣으면 충돌 경고가 계산됩니다.',
+      address: KAJANE_ADDR,
+      memo: 'NOL 일정표 Day 2 ①(숙소). 출발 시각은 미정 — 시간 기둥을 눌러 입력하세요.',
     }),
     stop('stop_2_2', {
       dayId: 'day_2', variantId: 'var_2a', order: 2,
-      title: '블루 라군 비치 (스노클링)', cat: 'activity', fixed: true, startTime: '10:30',
-      durationMin: 120, bufferMin: 15,
-      lat: C.BLUE_LAGOON.lat, lng: C.BLUE_LAGOON.lng,
-      address: 'Desa Padangbai, Manggis, Karangasem, Bali',
-      bookingStatus: '바우처 대조 필요(미확인)',
-      hoursNote: '매일 06:00~18:00 (조회 시점 기준 · 방문 당일 재확인)',
-      memo: '스노클링 투어 예약 시각·집합 장소·장비 포함 여부는 예약 바우처 대조 필요(미확인). 현지 업체 직접 컨택을 기본으로 함.',
+      title: '몽키 포레스트', cat: 'spot', fixed: false, startTime: '',
+      durationMin: 90, bufferMin: 15,
+      lat: C.MONKEY_FOREST.lat, lng: C.MONKEY_FOREST.lng,
+      address: 'Jl. Monkey Forest, Ubud, Gianyar, Bali',
+      hoursNote: '매일 09:00~17:00 (월요일 09:00~16:30) — Google 조회 시점 기준 · 방문 당일 재확인',
+      memo: 'NOL 일정표 ②(관광명소 · 우붓) — Google 지도 이름: Sacred Monkey Forest Sanctuary',
     }),
     stop('stop_2_3', {
       dayId: 'day_2', variantId: 'var_2a', order: 3,
-      title: '고아 라와 사원', cat: 'spot', fixed: false, startTime: '',
-      durationMin: 45, bufferMin: 10,
-      lat: C.GOA_LAWAH.lat, lng: C.GOA_LAWAH.lng,
-      address: 'Desa Pesinggahan, Dawan, Klungkung, Bali',
-      hoursNote: '24시간 (조회 시점 기준 · 방문 당일 재확인)',
-      aiHighlights: '',
-      duplicateFlag: '확인 필요(자동 삭제 금지)',
-      memo: 'NOL 캡처상 0m 중복 등록분은 자동 삭제하지 않고 확인 대상으로 메모 — 우선 1건만 유지 중. 재방문이면 그대로 두고, 중복이면 사용자가 삭제를 선택하세요.',
+      title: '피손 우붓 점', cat: 'food', fixed: false, startTime: '',
+      durationMin: 60, bufferMin: 10,
+      lat: C.PISON_UBUD.lat, lng: C.PISON_UBUD.lng,
+      address: 'Jl. Hanoman No.10X, Ubud, Gianyar, Bali',
+      hoursNote: '매일 07:00~23:00 (Google 조회 시점 기준 · 방문 당일 재확인)',
+      aiHighlights: '루왁커피·트러플스테이크·라떼 (AI 조사/방문 전 재확인)',
+      memo: 'NOL 일정표 ③(음식점 · 우붓) — 특색 정보는 AI 조사 필드로 분리한 참고값, 방문 전 재확인 필요.',
     }),
     stop('stop_2_4', {
       dayId: 'day_2', variantId: 'var_2a', order: 4,
-      title: '고아 가자', cat: 'spot', fixed: false, startTime: '',
-      durationMin: 60, bufferMin: 10,
-      lat: C.GOA_GAJAH.lat, lng: C.GOA_GAJAH.lng,
-      address: 'Desa Bedulu, Blahbatuh, Gianyar, Bali',
-      hoursNote: '매일 08:00~18:00 (조회 시점 기준 · 방문 당일 재확인)',
-      memo: '마지막 입장 시각은 방문 당일 재확인.',
+      title: '코코 슈퍼마켓 우붓', cat: 'etc', fixed: false, startTime: '',
+      durationMin: 30, bufferMin: 10,
+      lat: C.COCO_SUPERMARKET.lat, lng: C.COCO_SUPERMARKET.lng,
+      address: 'Jl. Hanoman, Ubud, Gianyar, Bali',
+      hoursNote: '매일 07:00~23:00 (Google 조회 시점 기준 · 방문 당일 재확인)',
+      memo: 'NOL 일정표 ④(쇼핑 · 우붓 · 표기 "코코 슈퍼마켓 우…") — Google 지도 이름: Coco Supermarket',
     }),
     stop('stop_2_5', {
       dayId: 'day_2', variantId: 'var_2a', order: 5,
-      title: '피손 우붓', cat: 'food', fixed: false, startTime: '',
-      durationMin: 60, bufferMin: 10,
-      lat: C.PISON_UBUD.lat, lng: C.PISON_UBUD.lng,
-      address: 'Ubud, Gianyar, Bali',
-      hoursNote: '매일 07:00~23:00 (조회 시점 기준 · 방문 당일 재확인)',
-      aiHighlights: '루왁커피·트러플스테이크·라떼 (AI 조사/방문 전 재확인)',
-      memo: '특색 정보는 AI 조사 필드로 분리한 참고값 — 방문 전 재확인 필요.',
+      title: '카자네 무아 빌라', cat: 'stay', fixed: false, startTime: '',
+      durationMin: 30, bufferMin: 15,
+      lat: C.KAJANE_MUA.lat, lng: C.KAJANE_MUA.lng,
+      address: KAJANE_ADDR,
+      memo: 'NOL 일정표 ⑤(숙소) — 숙소 복귀.',
     }),
     stop('stop_2_6', {
       dayId: 'day_2', variantId: 'var_2a', order: 6,
-      title: '카자네 무아 복귀', cat: 'stay', fixed: false, startTime: '',
-      durationMin: 20, bufferMin: 10,
-      lat: C.KAJANE_MUA.lat, lng: C.KAJANE_MUA.lng,
-      address: 'Ubud, Gianyar, Bali (상세 주소는 바우처 대조 필요)',
+      title: '우붓 왕궁', cat: 'spot', fixed: false, startTime: '',
+      durationMin: 45, bufferMin: 10,
+      lat: C.UBUD_PALACE.lat, lng: C.UBUD_PALACE.lng,
+      address: 'Jl. Raya Ubud No.8, Ubud, Gianyar, Bali',
+      memo: 'NOL 일정표 ⑥(관광명소 · 우붓) — Google 지도 이름: 우붓 왕궁 (Ubud Palace)',
     }),
-    note('note_2_1', 'day_2', 'var_2a', 7,
-      '확인 필요: 고아 라와 사원은 NOL 캡처에 같은 위치(0m)로 2번 등록되어 있었음. 자동 삭제하지 않고 1건만 두었으니 중복이면 삭제, 재방문이면 유지로 결정해 주세요. (같은 좌표 연속 일정은 0m 배지로 표시됩니다.)'),
+    stop('stop_2_7', {
+      dayId: 'day_2', variantId: 'var_2a', order: 7,
+      title: '우붓 시장', cat: 'etc', fixed: false, startTime: '',
+      durationMin: 45, bufferMin: 10,
+      lat: C.UBUD_MARKET.lat, lng: C.UBUD_MARKET.lng,
+      address: 'Jl. Raya Ubud No.35, Ubud, Gianyar, Bali',
+      memo: 'NOL 일정표 ⑦(쇼핑 · 우붓) — Google 지도 이름: Ubud Art Market',
+    }),
+    stop('stop_2_8', {
+      dayId: 'day_2', variantId: 'var_2a', order: 8,
+      title: 'ARTE Italian Restaurant', cat: 'food', fixed: false, startTime: '',
+      durationMin: 60, bufferMin: 10,
+      lat: C.ARTE_UBUD.lat, lng: C.ARTE_UBUD.lng,
+      address: 'Jl. Sri Wedari No.4, Ubud, Gianyar, Bali',
+      memo: 'NOL 일정표 ⑧(맛집 · 표기 "ARTE Italian R…") — Google 지도 이름: ARTE Italian Restaurant | Ubud',
+    }),
 
-    // ---------- Day 4 · 1.23(토) ----------
-    stop('stop_4_1', {
-      dayId: 'day_4', variantId: 'var_4a', order: 1,
-      title: '카자네 무아 체크아웃', cat: 'stay', fixed: false, startTime: '11:00',
+    // ---------- Day 3 · 1.22(금) · NOL 일정표 1~5 ----------
+    stop('stop_3_1', {
+      dayId: 'day_3', variantId: 'var_3a', order: 1,
+      title: '카자네 무아 빌라', cat: 'stay', fixed: false, startTime: '',
       durationMin: 30, bufferMin: 15,
       lat: C.KAJANE_MUA.lat, lng: C.KAJANE_MUA.lng,
-      address: 'Ubud, Gianyar, Bali (상세 주소는 바우처 대조 필요)',
+      address: KAJANE_ADDR,
+      memo: 'NOL 일정표 Day 3 ①(숙소). 출발 시각은 미정.',
+    }),
+    stop('stop_3_2', {
+      dayId: 'day_3', variantId: 'var_3a', order: 2,
+      title: '발리 새 공원', cat: 'spot', fixed: false, startTime: '',
+      durationMin: 90, bufferMin: 15,
+      lat: C.BALI_BIRD_PARK.lat, lng: C.BALI_BIRD_PARK.lng,
+      address: 'Jl. Serma Cok Ngurah Gambir, Singapadu, Sukawati, Gianyar, Bali',
+      memo: 'NOL 일정표 ②(관광명소) — Google 지도 이름: 발리 새 공원 (Bali Bird Park)',
+    }),
+    stop('stop_3_3', {
+      dayId: 'day_3', variantId: 'var_3a', order: 3,
+      title: '카자네 무아 빌라', cat: 'stay', fixed: false, startTime: '',
+      durationMin: 30, bufferMin: 15,
+      lat: C.KAJANE_MUA.lat, lng: C.KAJANE_MUA.lng,
+      address: KAJANE_ADDR,
+      memo: 'NOL 일정표 ③(숙소) — 숙소 복귀.',
+    }),
+    stop('stop_3_4', {
+      dayId: 'day_3', variantId: 'var_3a', order: 4,
+      title: '푸트리 우붓 스파 3', cat: 'activity', fixed: false, startTime: '',
+      durationMin: 90, bufferMin: 10,
+      lat: C.PUTRI_UBUD_SPA3.lat, lng: C.PUTRI_UBUD_SPA3.lng,
+      address: 'Jl. Bisma, Ubud, Gianyar, Bali',
+      memo: 'NOL 일정표 ④(테마/체험 · 우붓) — Google 지도 이름: Putri Ubud Spa 3',
+    }),
+    stop('stop_3_5', {
+      dayId: 'day_3', variantId: 'var_3a', order: 5,
+      title: '와룽 마칸 부 루스', cat: 'food', fixed: false, startTime: '',
+      durationMin: 60, bufferMin: 10,
+      lat: C.WARUNG_BU_RUS.lat, lng: C.WARUNG_BU_RUS.lng,
+      address: 'Jl. Suweta No.9, Ubud, Gianyar, Bali',
+      memo: 'NOL 일정표 ⑤(음식점 · 우붓) — Google 지도 이름: 와룽 마칸 부 루스 (Warung Makan Bu Rus)',
+    }),
+
+    // ---------- Day 4 · 1.23(토) · NOL 일정표 1~4 ----------
+    stop('stop_4_1', {
+      dayId: 'day_4', variantId: 'var_4a', order: 1,
+      title: '카자네 무아 빌라', cat: 'stay', fixed: false, startTime: '',
+      durationMin: 30, bufferMin: 15,
+      lat: C.KAJANE_MUA.lat, lng: C.KAJANE_MUA.lng,
+      address: KAJANE_ADDR,
       bookingStatus: '바우처 대조 필요(미확인)',
-      memo: '체크아웃 시각·우붓→스미냑 이동 수단(셔틀/차량)은 예약 바우처 대조 필요(미확인).',
+      memo: 'NOL 일정표 Day 4 ①(숙소) — 체크아웃·우붓→스미냑 이동 수단(셔틀/차량)은 예약 바우처 대조 필요(미확인).',
     }),
     stop('stop_4_2', {
       dayId: 'day_4', variantId: 'var_4a', order: 2,
-      title: '빌라 아우라야 (스미냑)', cat: 'stay', fixed: true, startTime: '15:00',
+      title: 'Villa Auraya', cat: 'stay', fixed: false, startTime: '',
       durationMin: 30, bufferMin: 15,
       lat: C.VILLA_AURAYA.lat, lng: C.VILLA_AURAYA.lng,
-      address: 'Seminyak, Badung, Bali (상세 주소는 바우처 대조 필요)',
+      address: 'Gg. Kuku Anyar B No.18, Kerobokan Kelod, Kuta Utara, Badung, Bali',
       bookingStatus: '바우처 대조 필요(미확인)',
-      hoursNote: '24시간 (조회 시점 기준)',
-      memo: '체크인 시각은 예약 바우처 대조 필요(미확인).',
+      memo: 'NOL 일정표 ②(숙소 · 나만의 장소) — 체크인 시각은 예약 바우처 대조 필요(미확인).',
+    }),
+    stop('stop_4_3', {
+      dayId: 'day_4', variantId: 'var_4a', order: 3,
+      title: 'Kelia Spa', cat: 'activity', fixed: false, startTime: '',
+      durationMin: 90, bufferMin: 10,
+      lat: C.KELIA_SPA.lat, lng: C.KELIA_SPA.lng,
+      address: 'Jl. Cendrawasih, Kerobokan Kelod, Kuta Utara, Badung, Bali',
+      memo: 'NOL 일정표 ③(나만의 장소) — Google 지도 이름: Kelia Spa (스미냑)',
+    }),
+    stop('stop_4_4', {
+      dayId: 'day_4', variantId: 'var_4a', order: 4,
+      title: 'Sanur Medical Clinic', cat: 'etc', fixed: false, startTime: '',
+      durationMin: 60, bufferMin: 10,
+      lat: C.SANUR_MEDICAL.lat, lng: C.SANUR_MEDICAL.lng,
+      address: 'Jl. Bypass Ngurah Rai No.243, Sanur, Denpasar Selatan, Bali',
+      memo: 'NOL 일정표 ④(나만의 장소 · 표기 "Sanur Medical…"). Google 지도 검색 결과 "Sanur Medical Clinic"(Jl. Bypass Ngurah Rai No.243, Sanur)으로 매칭 — 방문 전 확인 필요.',
     }),
 
-    // ---------- Day 6 · 1.25(월) ----------
+    // ---------- Day 5 · 1.24(일) · NOL 일정표 1~4 (PDF 5와 5-2는 같은 Day 5 중복) ----------
+    stop('stop_5_1', {
+      dayId: 'day_5', variantId: 'var_5a', order: 1,
+      title: 'Villa Auraya', cat: 'stay', fixed: false, startTime: '',
+      durationMin: 30, bufferMin: 15,
+      lat: C.VILLA_AURAYA.lat, lng: C.VILLA_AURAYA.lng,
+      address: 'Gg. Kuku Anyar B No.18, Kerobokan Kelod, Kuta Utara, Badung, Bali',
+      memo: 'NOL 일정표 Day 5 ①(숙소). 출발 시각은 미정.',
+    }),
+    stop('stop_5_2', {
+      dayId: 'day_5', variantId: 'var_5a', order: 2,
+      title: '와룽 니아', cat: 'food', fixed: false, startTime: '',
+      durationMin: 60, bufferMin: 10,
+      lat: C.WARUNG_NIA.lat, lng: C.WARUNG_NIA.lng,
+      address: 'Jl. Kayu Aya No.19-21, Seminyak, Badung, Bali',
+      memo: 'NOL 일정표 ②(음식점 · 스미냑) — Google 지도 이름: Warung Nia Balinese Food & Pork Ribs',
+    }),
+    stop('stop_5_3', {
+      dayId: 'day_5', variantId: 'var_5a', order: 3,
+      title: '스미냑 빌리지', cat: 'etc', fixed: false, startTime: '',
+      durationMin: 60, bufferMin: 10,
+      lat: C.SEMINYAK_VILLAGE.lat, lng: C.SEMINYAK_VILLAGE.lng,
+      address: 'Jl. Kayu Cendana No.8, Seminyak, Badung, Bali',
+      memo: 'NOL 일정표 ③(쇼핑 · 스미냑) — Google 지도 이름: 스미냑 빌리지 (Seminyak Village)',
+    }),
+    stop('stop_5_4', {
+      dayId: 'day_5', variantId: 'var_5a', order: 4,
+      title: '빈땅 슈퍼마켓 스미냑', cat: 'etc', fixed: false, startTime: '',
+      durationMin: 30, bufferMin: 10,
+      lat: C.BINTANG_SEMINYAK.lat, lng: C.BINTANG_SEMINYAK.lng,
+      address: 'Jl. Raya Seminyak No.17, Seminyak, Badung, Bali',
+      memo: 'NOL 일정표 ④(쇼핑 · 스미냑 · 표기 "빈땅 슈퍼마켓 스…") — Google 지도 이름: Bintang Supermarket Seminyak',
+    }),
+
+    // ---------- Day 6 · 1.25(월) · NOL 일정표 1~3 + 하단 미지정 메모 ----------
     stop('stop_6_1', {
       dayId: 'day_6', variantId: 'var_6a', order: 1,
-      title: '빌라 아우라야 출발', cat: 'stay', fixed: false, startTime: '16:00',
-      durationMin: 10, bufferMin: 10,
+      title: 'Villa Auraya', cat: 'stay', fixed: false, startTime: '',
+      durationMin: 30, bufferMin: 15,
       lat: C.VILLA_AURAYA.lat, lng: C.VILLA_AURAYA.lng,
-      address: 'Seminyak, Badung, Bali (상세 주소는 바우처 대조 필요)',
+      address: 'Gg. Kuku Anyar B No.18, Kerobokan Kelod, Kuta Utara, Badung, Bali',
+      memo: 'NOL 일정표 Day 6 ①(숙소) — 체크아웃 시각은 미정.',
     }),
     stop('stop_6_2', {
       dayId: 'day_6', variantId: 'var_6a', order: 2,
-      title: '스미냑 비치', cat: 'spot', fixed: false, startTime: '16:30',
-      durationMin: 120, bufferMin: 15,
-      lat: C.SEMINYAK_BEACH.lat, lng: C.SEMINYAK_BEACH.lng,
-      address: 'Seminyak Beach, Badung, Bali',
-      memo: '일몰 산책 후보. 관광(spot)으로 분류해 둠 — 해변·식당 분류는 취향대로 바꿔도 됩니다. 귀국일이 1/25로 확정되면 이 날 일정은 조정 필요.',
+      title: '재스민 스파', cat: 'activity', fixed: false, startTime: '',
+      durationMin: 90, bufferMin: 10,
+      lat: C.JASMINE_SPA_KUTA.lat, lng: C.JASMINE_SPA_KUTA.lng,
+      address: 'Jl. Bypass Ngurah Rai, Tuban, Kuta, Badung, Bali',
+      memo: 'NOL 일정표 ②(테마/체험 · 꾸따). Google 지도 검색 결과 이름은 "Jasmine Aromatic House(자스민 아로마틱 하우스 · Jl. Bypass Ngurah Rai, Tuban)" — 같은 곳으로 추정, 방문 전 확인 필요.',
     }),
-    note('note_6_1', 'day_6', 'var_6a', 3,
-      '귀국일 미확정(2027-01-25 또는 01-26) — 예약 바우처 대조 필요(미확인). 확정 전까지 어느 한쪽으로 단정하지 않습니다.'),
+    stop('stop_6_3', {
+      dayId: 'day_6', variantId: 'var_6a', order: 3,
+      title: '응우라라이 공항', cat: 'move', fixed: false, startTime: '',
+      durationMin: 60, bufferMin: 30,
+      lat: C.AIRPORT_DPS.lat, lng: C.AIRPORT_DPS.lng,
+      address: 'Ngurah Rai International Airport, Badung, Bali',
+      bookingStatus: '바우처 대조 필요(미확인)',
+      memo: 'NOL 일정표 ③(관광명소) — 귀국 항공편 시각·공항 도착 목표 시각은 예약 바우처 대조 필요(미확인).',
+    }),
+    stop('stop_6_4', {
+      dayId: 'day_6', variantId: 'var_6a', order: 4,
+      title: 'BX570 에어부산 귀국 (2027-01-26 00:05 출발)', cat: 'move', fixed: true, startTime: '',
+      durationMin: 60, bufferMin: 30,
+      lat: null, lng: null,
+      address: 'Ngurah Rai International Airport, Badung, Bali (출발)',
+      bookingStatus: '바우처 대조 필요(미확인)',
+      memo: '에어부산 BX570 · 2027-01-26(화) 00:05 현지 출발(자정 넘김). Day 6(1/25) 밤 응우라라이 공항으로 이동해 수속한 뒤 1/26 00:05 탑승 — 그래서 NOL 일정표는 1/20~25, 캘린더는 1/26 으로 표기됩니다. 시작 시각 칸은 1/25 안의 시각만 담아 00:05(다음 날)를 넣을 수 없어 비워 두었어요(시각 고정 🔒). 도착 시각·도착 공항은 항공권 확인 필요.',
+    }),
+    note('note_6_1', 'day_6', 'var_6a', 5,
+      'NOL 일정표 하단 미지정 메모: "남부투어.띠르따..." — 날짜·장소가 지정되지 않은 메모라 원문 그대로 보존합니다(일정에는 넣지 않음).'),
   ];
 
   const wishlist = [
-    { id: 'w_1', revision: 1, updatedBy: 'seed', updatedAt: SEED_AT, title: '우붓 몽키 포레스트 (후보)', cat: 'spot', lat: null, lng: null, memo: '좌표·영업시간 미입력 — 후보 단계' },
+    { id: 'w_1', revision: 1, updatedBy: 'seed', updatedAt: SEED_AT, title: '우붓 스윙 (후보)', cat: 'spot', lat: null, lng: null, memo: 'NOL 일정표 지도 영역에 보이던 주변 후보 — 좌표·영업시간 미입력, 후보 단계' },
     { id: 'w_2', revision: 1, updatedBy: 'seed', updatedAt: SEED_AT, title: '뜨갈랄랑 계단식 논 (후보)', cat: 'spot', lat: null, lng: null, memo: '좌표·영업시간 미입력 — 후보 단계' },
-    { id: 'w_3', revision: 1, updatedBy: 'seed', updatedAt: SEED_AT, title: '사누르 해변 (후보)', cat: 'spot', lat: null, lng: null, memo: '귀국일 확정 후 동선 보고 판단' },
+    { id: 'w_3', revision: 1, updatedBy: 'seed', updatedAt: SEED_AT, title: '사누르 해변 (후보)', cat: 'spot', lat: null, lng: null, memo: 'Day 4 Sanur Medical 동선과 함께 판단' },
   ];
 
   const votes = [
@@ -239,27 +392,28 @@ export function buildBaliSeed() {
     ['c_1', '서류·예약', '여권 유효기간 6개월 이상 확인'],
     ['c_2', '서류·예약', '전자티켓·예약 바우처 PDF 오프라인 보관'],
     ['c_3', '서류·예약', '호텔 셔틀 조건(무료 구간·시간대) 바우처로 확인'],
-    ['c_4', '서류·예약', '귀국일(1/25 vs 1/26) 바우처 대조'],
+    ['c_4', '서류·예약', '귀국 항공편 BX570 · 2027-01-26(화) 00:05 출발 — 공항 도착 목표 시각·탑승 수속 바우처 대조'],
     ['c_5', '짐', '상비약·모기 기피제'],
     ['c_6', '짐', '충전기·멀티어댑터'],
-    ['c_7', '짐', '스노클링 장비(대여 예약 여부 확인)'],
+    ['c_7', '짐', '스파·풀 이용용 여벌 옷·수영복'],
     ['c_8', '짐', '방수팩·자외선 차단제'],
     ['c_9', '출발 당일', '여권·지갑·휴대폰 최종 확인'],
-    ['c_10', '출발 당일', '공항 도착 2시간 전 출발'],
+    ['c_10', '출발 당일', 'BX569 17:05 출발 — 공항 도착 2시간 전 출발 (출발 공항 확인)'],
     ['c_11', '출발 당일', '최신 일정표 PDF 별도 파일로 보관'],
   ].map(([id, group, text]) => ({ id, group, text, done: false, doneBy: null, revision: 1, updatedBy: 'seed', updatedAt: SEED_AT }));
 
   return {
     schemaVersion: SCHEMA_VERSION,
+    seedVersion: SEED_VERSION,
     tripId: 'trip_bali_draft_001',
     revision: 1,
     updatedAt: SEED_AT,
     trip: {
-      title: '발리 가족여행 초안',
+      title: '발리 가족여행 (NOL 일정 1/20~25)',
       startDate: '2027-01-20',
-      endDate: '2027-01-26',
-      endDateStatus: '미확정 (2027-01-25 또는 01-26 확인 필요)',
-      returnDateStatus: '예약 바우처 대조 필요(미확인) · 1/25 vs 1/26',
+      endDate: '2027-01-25',
+      endDateStatus: '',
+      returnDateStatus: '',
       homeTz: 'Asia/Seoul',
       localTz: 'Asia/Makassar',
       members: MEMBERS.map((m) => ({ ...m })),
@@ -282,7 +436,7 @@ export function buildBaliSeed() {
     photos: [],
     auditLog: [{
       id: 'chg_seed', entityType: 'trip', entityId: 'trip_bali_draft_001', change: 'seed',
-      by: 'seed', at: SEED_AT, summary: '초기 초안 생성 — 7일 틀 + Day 1·2·4·6 (Day 3·5·7 미입력)',
+      by: 'seed', at: SEED_AT, summary: 'NOL 발리 일정표(2027-01-20 ~ 01-25) 기준 초기 초안 — Day 1~6 · 28곳 · 메모 1 · 항공편 BX569/BX570',
     }],
   };
 }

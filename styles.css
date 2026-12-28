@@ -494,6 +494,39 @@ p { margin: 0; }
 .leg-card .input-sm { width: 62px; }
 .tl-actions { display: flex; gap: 8px; padding: 10px 2px 6px 42px; flex-wrap: wrap; }
 
+/* ---------- v1.4.2: 왼쪽 2줄 시간 기둥 + 시간 전용 미니 시트 ---------- */
+.tl-main { min-width: 0; }
+.tl-cardline { display: flex; align-items: stretch; gap: 6px; min-width: 0; }
+.tl-cardline > .card { flex: 1 1 auto; min-width: 0; }
+.tl-timecol {
+  flex: 0 0 52px; width: 52px; min-width: 52px; box-sizing: border-box;
+  display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 1px;
+  margin: 6px 0 4px; padding: 4px 2px; border-radius: 10px; border: 1px solid transparent;
+  cursor: pointer; user-select: none; text-align: center; font-variant-numeric: tabular-nums;
+  transition: background .12s, border-color .12s;
+}
+.tl-timecol:hover, .tl-timecol:focus-visible { background: var(--surface-2); border-color: var(--line); outline: none; }
+.tl-timecol .tc-start { font-size: 14px; font-weight: 800; line-height: 1.15; color: var(--text); letter-spacing: -.01em; }
+.tl-timecol .tc-end { font-size: 11.5px; font-weight: 600; line-height: 1.2; color: var(--muted); }
+.tl-timecol .tc-end.is-explicit { font-weight: 700; color: var(--text-2); }
+.tl-timecol .tc-dayoff { display: inline-block; margin-left: 1px; font-size: 9.5px; font-weight: 700; color: var(--warn); }
+.tl-timecol .tc-tbd { font-size: 12.5px; font-weight: 700; color: var(--muted); }
+.tl-timecol.is-tbd { border-style: dashed; border-color: var(--line); }
+.time-chips { display: flex; flex-wrap: wrap; gap: 6px; margin-top: 4px; }
+.time-chip {
+  border: 1px solid var(--line-strong); background: var(--surface); border-radius: 999px; padding: 6px 12px;
+  font-size: 13px; font-weight: 750; color: var(--text-2); cursor: pointer; font-variant-numeric: tabular-nums;
+}
+.time-chip:hover { border-color: var(--accent); }
+.time-chip.is-active { background: var(--accent); border-color: var(--accent); color: var(--accent-ink); }
+.chip-toggle {
+  border: 1px solid var(--line-strong); background: var(--surface); border-radius: 999px; padding: 6px 12px;
+  font-size: 13px; font-weight: 750; color: var(--text-2); cursor: pointer;
+}
+.chip-toggle.is-on { background: var(--blue-soft); border-color: var(--blue); color: var(--text); }
+.sheet-time .sheet-title .hint { font-weight: 600; }
+.sheet-time .field-row { align-items: flex-start; }
+
 /* ---------- 시트 / 모달 ---------- */
 
 .sheet-root, .modal-root {
