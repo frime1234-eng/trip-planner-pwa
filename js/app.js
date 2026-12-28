@@ -385,7 +385,7 @@ function renderTopbar() {
   const members = activeMembers();
   const themeIcon = ui.theme === 'auto' ? '🌓' : ui.theme === 'dark' ? '🌙' : '☀️';
   el.innerHTML = `
-    <div class="brand"><span class="brand-mark">🧭</span><span class="brand-name">여행 플래너</span></div>
+    <div class="brand"><span class="brand-mark">🧭</span><span class="brand-name">대위의 공유 여행 플래너</span></div>
     <button class="trip-title-btn" data-action="open-trip-edit" title="여행 정보 수정">${esc(trip.title || '여행')}</button>
     <nav class="top-tabs" aria-label="주요 화면">
       ${VIEWS.map((v) => `<button class="top-tab${ui.view === v.id ? ' is-active' : ''}" data-action="nav-view" data-view="${v.id}">${v.label}</button>`).join('')}
@@ -1544,7 +1544,7 @@ function renderShareView() {
       </div>
     </div>`);
 
-  parts.push(`<div class="hint" style="text-align:center;padding:8px 0 20px">공유 여행 플래너 PWA · v${esc(APP_VERSION)} · schema ${esc(SCHEMA_VERSION)}</div>`);
+  parts.push(`<div class="hint" style="text-align:center;padding:8px 0 20px">대위의 공유 여행 플래너 · v${esc(APP_VERSION)} · schema ${esc(SCHEMA_VERSION)}</div>`);
   parts.push('</div>');
   return parts.join('');
 }
@@ -2147,7 +2147,7 @@ const actions = {
     openConfirm({
       title: '이 기기 잠그기',
       confirmLabel: '잠그기',
-      message: '이 기기에서 여행 플래너를 잠그고 첫 화면(비밀번호)으로 돌아갑니다.\n저장된 일정 데이터는 지워지지 않으며, 비밀번호를 다시 입력하면 그대로 열립니다.',
+      message: '이 기기에서 대위의 공유 여행 플래너를 잠그고 첫 화면(비밀번호)으로 돌아갑니다.\n저장된 일정 데이터는 지워지지 않으며, 비밀번호를 다시 입력하면 그대로 열립니다.',
       onConfirm: () => { lockDevice(); },
     });
   },

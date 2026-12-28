@@ -100,7 +100,7 @@ export function buildPrintHTML(store, opts = {}) {
   const parts = [];
   parts.push('<article class="print-doc">');
   parts.push(`<header class="print-head">
-    <div class="print-kicker">공유 여행 플래너 · 일정표 · ${escHtml(scopeLabel)}${companion ? ' · 예약번호·개인 메모 제외' : ''}</div>
+    <div class="print-kicker">대위의 공유 여행 플래너 · 일정표 · ${escHtml(scopeLabel)}${companion ? ' · 예약번호·개인 메모 제외' : ''}</div>
     <h1 class="print-title">${escHtml(trip.title || '여행')}</h1>
     <div class="print-meta">${escHtml(trip.startDate || '')} ~ ${escHtml(trip.endDate || '')} · 현지 ${escHtml(localAbbr)}(${escHtml(localTz)}) / 한국 ${escHtml(tzAbbr(homeTz))}(${escHtml(homeTz)})</div>
     ${trip.endDateStatus ? `<div class="print-meta print-warn">귀국일: ${escHtml(trip.endDateStatus)}</div>` : ''}
@@ -173,7 +173,7 @@ export function buildPrintHTML(store, opts = {}) {
     parts.push('</section>');
   }
   parts.push(`<footer class="print-foot">
-    <div>이 일정표는 공유 여행 플래너 PWA(Phase 1)에서 오프라인으로 생성했습니다. 채택안만 출력되며, 예약번호·개인 메모·바우처·경비는 ${companion || (!memoOn && !refOn) ? '제외' : '선택 포함'}되었습니다.</div>
+    <div>이 일정표는 대위의 공유 여행 플래너(Phase 1)에서 오프라인으로 생성했습니다. 채택안만 출력되며, 예약번호·개인 메모·바우처·경비는 ${companion || (!memoOn && !refOn) ? '제외' : '선택 포함'}되었습니다.</div>
     <div>지도·검색 결과에는 특색·사진·영업시간이 포함되지 않으며, 영업시간·셔틀 조건·귀국일은 예약 바우처로 최종 대조가 필요합니다.</div>
   </footer>`);
   parts.push('</article>');
@@ -253,7 +253,7 @@ export function buildICS(store, { includeMemos = false, now = new Date() } = {})
       if (s.aiHighlights) descParts.push(`특색(재확인): ${s.aiHighlights}`);
       if (s.bookingStatus) descParts.push(`예약 상태: ${s.bookingStatus}`);
       if (includeMemos && s.memo) descParts.push(`메모: ${s.memo}`);
-      descParts.push('채택안 기준 · 공유 여행 플래너 PWA');
+      descParts.push('채택안 기준 · 대위의 공유 여행 플래너');
       lines.push('BEGIN:VEVENT');
       lines.push(`UID:${icsEscape(s.id)}@trip-planner-pwa`);
       lines.push(`DTSTAMP:${icsUtcNow(now)}`);

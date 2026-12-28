@@ -1,6 +1,6 @@
 {
-  "name": "공유 여행 플래너",
-  "short_name": "여행 플래너",
+  "name": "대위의 공유 여행 플래너",
+  "short_name": "대위 여행플래너",
   "description": "가족·동행자와 함께 쓰는 오프라인 여행 일정표 PWA — 일정·지도·가계부·AI JSON 패치 (Phase 1 MVP)",
   "lang": "ko",
   "dir": "ltr",
