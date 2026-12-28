@@ -184,21 +184,52 @@ export function isGoogleMapsReady() {
     && loaderState.status === 'ready';
 }
 
+const LIBRARY_IMPORT_TIMEOUT_MS = 4500;
+
+/** importLibrary(name) 을 시간 제한과 함께 호출 — 실패·지연·미지원이면 null 을 돌려준다(예외 없음) */
+function importLibrarySafe(g, name, timeoutMs = LIBRARY_IMPORT_TIMEOUT_MS) {
+  if (!g || !g.maps || typeof g.maps.importLibrary !== 'function') return Promise.resolve(null);
+  let timer = null;
+  try {
+    const call = Promise.resolve(g.maps.importLibrary(name)).catch(() => null);
+    const timeout = new Promise((resolve) => { timer = setTimeout(() => resolve(null), timeoutMs); });
+    return Promise.race([call, timeout]).then((lib) => {
+      if (timer) clearTimeout(timer);
+      return lib || null;
+    });
+  } catch (e) {
+    if (timer) clearTimeout(timer);
+    return Promise.resolve(null);
+  }
+}
+
+/**
+ * v1.4.4: loading=async 환경에서 importLibrary('maps') 가 실패·지연돼도
+ * window.google.maps.Map 이 이미 있어 지도를 만들 수 있으면 정상 통과시킨다.
+ * (maps 모듈·전역 어느 쪽에도 Map 생성자가 없을 때만 실패로 처리)
+ */
 async function waitForLibraries() {
   const g = window.google;
   if (!g || !g.maps) throw new Error('maps-missing');
-  let mapsLib = g.maps;
+  const globalMap = () => (g.maps && typeof g.maps.Map === 'function' ? g.maps.Map : null);
+  let mapsLib = null;
   let markerLib = null;
   if (typeof g.maps.importLibrary === 'function') {
-    try {
-      const m = await g.maps.importLibrary('maps');
-      if (m) mapsLib = m;
-    } catch (e) { /* importLibrary 실패해도 전역 google.maps 로 진행 */ }
-    try {
-      markerLib = await g.maps.importLibrary('marker');
-    } catch (e) { markerLib = null; }
+    if (!globalMap()) {
+      mapsLib = await importLibrarySafe(g, 'maps');
+      if (!(mapsLib && typeof mapsLib.Map === 'function') && !globalMap()) {
+        // 첫 호출이 일시적으로 실패·지연된 경우를 위해 한 번 더 시도
+        mapsLib = await importLibrarySafe(g, 'maps');
+      }
+    }
+    const haveMaps = (mapsLib && typeof mapsLib.Map === 'function') || !!globalMap();
+    if (haveMaps) markerLib = await importLibrarySafe(g, 'marker', 2000);
   }
-  return { maps: mapsLib || g.maps, marker: markerLib };
+  const MapCtor = (mapsLib && mapsLib.Map) || globalMap();
+  if (typeof MapCtor !== 'function') throw new Error('maps-library-missing');
+  // 모듈에 Map 이 있으면 모듈을, 없고 전역에만 있으면 전역 google.maps 를 maps 로 쓴다
+  const maps = (mapsLib && typeof mapsLib.Map === 'function') ? mapsLib : g.maps;
+  return { maps, marker: markerLib };
 }
 
 /**
@@ -276,7 +307,9 @@ export function loadGoogleMaps(apiKey, options = {}) {
       try {
         const libs = await waitForLibraries();
         if (authFailedFor === key) return done({ ok: false, code: 'auth-failure', error: GOOGLE_AUTH_FAILURE_MESSAGE });
-        if (!window.google || !window.google.maps) throw new Error('maps-missing');
+        const mapCtorReady = (libs && libs.maps && typeof libs.maps.Map === 'function')
+          || (window.google && window.google.maps && typeof window.google.maps.Map === 'function');
+        if (!mapCtorReady) throw new Error('maps-library-missing');
         libraryState = libs || { maps: window.google.maps, marker: null };
         done({ ok: true });
       } catch (e) {
@@ -525,20 +558,73 @@ let gmapPolylines = [];
 let gmapInfoWindow = null;
 let gmapPreviewMarker = null;
 let gmapCallbacks = {};
+let lastMountError = '';
 
+/** 마지막 mountGoogleMap() 실패 원인 문자열 (성공 시 빈 문자열) — app.js 가 ui.mapEngine.error 에 표시 */
+export function getLastMountError() {
+  return lastMountError;
+}
+
+const MAPS_API_MEMBERS = ['Map', 'InfoWindow', 'Polyline', 'LatLngBounds', 'Marker', 'SymbolPath', 'event'];
+
+/**
+ * v1.4.4: Map 생성자는 libraryState.maps 와 window.google.maps 중 한 곳에만 있을 수 있다.
+ * 둘 다 확인해 Map 이 확보될 때만 API 파사드를 돌려주고, InfoWindow·Polyline·LatLngBounds·
+ * Marker·SymbolPath·event 도 둘 중 있는 쪽에서 안전하게 가져온다.
+ */
 function getMapsApi() {
-  if (typeof window === 'undefined' || !window.google) return null;
-  return libraryState.maps && libraryState.maps.Map ? libraryState.maps : window.google.maps;
+  if (typeof window === 'undefined') return null;
+  const lib = (libraryState && libraryState.maps) || null;
+  const glob = (window.google && window.google.maps) || null;
+  const MapCtor = (lib && lib.Map) || (glob && glob.Map);
+  if (typeof MapCtor !== 'function') return null;
+  const api = {};
+  for (const src of [lib, glob]) {
+    if (!src) continue;
+    for (const name of MAPS_API_MEMBERS) {
+      if (api[name] === undefined && src[name] !== undefined) api[name] = src[name];
+    }
+  }
+  api.Map = MapCtor;
+  return api;
+}
+
+function getConfiguredMapId() {
+  return MAPS_CONFIG && MAPS_CONFIG.mapId ? String(MAPS_CONFIG.mapId).trim() : '';
+}
+
+function getMapsEvent() {
+  const api = getMapsApi();
+  if (api && api.event) return api.event;
+  return (typeof window !== 'undefined' && window.google && window.google.maps && window.google.maps.event) || null;
 }
 
 function getAdvancedMarkerCtor() {
-  if (typeof window === 'undefined' || !window.google) return null;
+  if (typeof window === 'undefined') return null;
   if (libraryState.marker && typeof libraryState.marker.AdvancedMarkerElement === 'function') {
     return libraryState.marker.AdvancedMarkerElement;
   }
-  if (window.google.maps && window.google.maps.marker && typeof window.google.maps.marker.AdvancedMarkerElement === 'function') {
+  if (window.google && window.google.maps && window.google.maps.marker && typeof window.google.maps.marker.AdvancedMarkerElement === 'function') {
     return window.google.maps.marker.AdvancedMarkerElement;
   }
+  return null;
+}
+
+/**
+ * legacy google.maps.Marker 생성자 — 2026 Google 문서 기준으로 Marker 는 'marker' 라이브러리
+ * (importLibrary('marker') 결과의 Marker)에 있다. maps 모듈·전역 google.maps.Marker 도 함께 확인한다.
+ */
+function getLegacyMarkerCtor() {
+  if (typeof window === 'undefined') return null;
+  if (libraryState.marker && typeof libraryState.marker.Marker === 'function') {
+    return libraryState.marker.Marker;
+  }
+  if (libraryState.maps && typeof libraryState.maps.Marker === 'function') {
+    return libraryState.maps.Marker;
+  }
+  const glob = window.google && window.google.maps;
+  if (glob && typeof glob.Marker === 'function') return glob.Marker;
+  if (glob && glob.marker && typeof glob.marker.Marker === 'function') return glob.marker.Marker;
   return null;
 }
 
@@ -579,7 +665,7 @@ export function buildInfoWindowHtml(marker = {}) {
 }
 
 export function isGoogleMapMountedOn(el) {
-  return !!gmap && gmapMountedEl === el;
+  return !!gmap && !!el && gmapMountedEl === el;
 }
 
 export function destroyGoogleMap() {
@@ -614,7 +700,9 @@ function readLatLng(pos) {
 function makeMarker(m, { draggable = false, preview = false, onClick = null } = {}) {
   const mapsApi = getMapsApi();
   if (!mapsApi) return null;
-  const AdvancedMarker = getAdvancedMarkerCtor();
+  // AdvancedMarkerElement 는 mapId 가 설정된 지도에서만 사용한다 — mapId 가 없으면 legacy Marker 로 그린다
+  const AdvancedMarker = getConfiguredMapId() ? getAdvancedMarkerCtor() : null;
+  const LegacyMarker = AdvancedMarker ? null : getLegacyMarkerCtor();
   const position = { lat: m.lat, lng: m.lng };
   const title = m.title || '';
   let mk = null;
@@ -629,15 +717,16 @@ function makeMarker(m, { draggable = false, preview = false, onClick = null } = 
       title,
       gmpDraggable: !!draggable,
     });
-  } else if (typeof window.google.maps.Marker === 'function') {
-    const Marker = window.google.maps.Marker;
+  } else if (typeof LegacyMarker === 'function') {
+    const Marker = LegacyMarker;
+    const SymbolPath = (mapsApi && mapsApi.SymbolPath) || (window.google && window.google.maps && window.google.maps.SymbolPath);
     const opts = {
       map: gmap,
       position,
       title,
       draggable: !!draggable,
       icon: {
-        path: window.google.maps.SymbolPath ? window.google.maps.SymbolPath.CIRCLE : 0,
+        path: SymbolPath ? SymbolPath.CIRCLE : 0,
         fillColor: m.color || '#64748B',
         fillOpacity: 1,
         strokeColor: '#ffffff',
@@ -690,10 +779,25 @@ function attachDragEnd(mk, handler) {
 }
 
 export function mountGoogleMap(el, cbs = {}) {
-  if (!isGoogleMapsReady()) return false;
+  lastMountError = '';
+  if (!el) {
+    lastMountError = 'target element missing';
+    return false;
+  }
+  if (!isGoogleMapsReady()) {
+    const st = loaderState || {};
+    const hasGlobalMap = !!(typeof window !== 'undefined' && window.google && window.google.maps && typeof window.google.maps.Map === 'function');
+    lastMountError = `isGoogleMapsReady false (status=${st.status || 'idle'}${st.code ? `, code=${st.code}` : ''}, google.maps.Map=${hasGlobalMap ? 'ok' : 'missing'})`;
+    return false;
+  }
   const mapsApi = getMapsApi();
   const MapCtor = mapsApi && mapsApi.Map;
-  if (typeof MapCtor !== 'function') return false;
+  if (typeof MapCtor !== 'function') {
+    const libHas = !!(libraryState.maps && typeof libraryState.maps.Map === 'function');
+    const globHas = !!(window.google && window.google.maps && typeof window.google.maps.Map === 'function');
+    lastMountError = `MapCtor missing (libraryState.maps.Map=${libHas ? 'ok' : 'missing'}, window.google.maps.Map=${globHas ? 'ok' : 'missing'})`;
+    return false;
+  }
   destroyGoogleMap();
   gmapCallbacks = cbs || {};
   const options = {
@@ -704,17 +808,25 @@ export function mountGoogleMap(el, cbs = {}) {
     fullscreenControl: false,
     clickableIcons: false,
   };
-  // AdvancedMarkerElement 는 mapId 가 필요하다 (설정값이 없으면 Google 공식 데모 ID)
-  options.mapId = MAPS_CONFIG.mapId || DEMO_MAP_ID;
+  // v1.4.4: mapId 는 MAPS_CONFIG.mapId 가 설정된 경우에만 쓴다.
+  // 예전처럼 DEMO_MAP_ID 를 강제하면 벡터(웹GL) 지도 경로로 가서 환경에 따라 생성이 실패하고
+  // legacy Marker 도 못 쓴다 — 비어 있으면 일반 지도 + legacy Marker 로 번호 핀·동선·클릭·드래그를 그린다.
+  const configuredMapId = getConfiguredMapId();
+  if (configuredMapId) options.mapId = configuredMapId;
 
   try {
     gmap = new MapCtor(el, options);
   } catch (e) {
     gmap = null; gmapMountedEl = null;
+    lastMountError = `Map constructor error: ${e && e.message ? e.message : String(e)}`;
     return false;
   }
-  if (!gmap) { gmapMountedEl = null; return false; }
-  const InfoWindowCtor = mapsApi.InfoWindow || (window.google.maps && window.google.maps.InfoWindow);
+  if (!gmap) {
+    gmapMountedEl = null;
+    lastMountError = 'Map constructor returned no instance';
+    return false;
+  }
+  const InfoWindowCtor = mapsApi.InfoWindow || (window.google && window.google.maps && window.google.maps.InfoWindow);
   gmapInfoWindow = typeof InfoWindowCtor === 'function' ? new InfoWindowCtor() : null;
 
   if (typeof gmap.addListener === 'function') {
@@ -727,6 +839,7 @@ export function mountGoogleMap(el, cbs = {}) {
     });
   }
   gmapMountedEl = el;
+  lastMountError = '';
   return true;
 }
 
@@ -788,7 +901,7 @@ export function renderGoogleMapItems({ markers = [], lines = [], previewPin = nu
         repeat: '14px',
       }];
     }
-    const PolylineCtor = mapsApi.Polyline || (window.google.maps && window.google.maps.Polyline);
+    const PolylineCtor = mapsApi.Polyline || (window.google && window.google.maps && window.google.maps.Polyline);
     if (typeof PolylineCtor === 'function') {
       try { gmapPolylines.push(new PolylineCtor(opts)); } catch (e) { /* ignore */ }
     }
@@ -837,15 +950,16 @@ export function renderGoogleMapItems({ markers = [], lines = [], previewPin = nu
       if (typeof gmap.setCenter === 'function') gmap.setCenter(bounds[0]);
       if (typeof gmap.setZoom === 'function') gmap.setZoom(16);
     } else {
-      const LatLngBounds = window.google.maps.LatLngBounds;
+      const LatLngBounds = mapsApi.LatLngBounds || (window.google && window.google.maps && window.google.maps.LatLngBounds);
       if (typeof LatLngBounds === 'function' && typeof gmap.fitBounds === 'function') {
         const b = new LatLngBounds();
         for (const p of bounds) b.extend(p);
         gmap.fitBounds(b, { top: 36, right: 36, bottom: 36, left: 36 });
         // fitBounds 뒤 최대 확대를 Leaflet 과 맞춘다(maxZoom 16)
         try {
-          if (window.google.maps.event && typeof window.google.maps.event.addListenerOnce === 'function') {
-            window.google.maps.event.addListenerOnce(gmap, 'idle', () => {
+          const mapsEvent = mapsApi.event || (window.google && window.google.maps && window.google.maps.event);
+          if (mapsEvent && typeof mapsEvent.addListenerOnce === 'function') {
+            mapsEvent.addListenerOnce(gmap, 'idle', () => {
               if (gmap && typeof gmap.getZoom === 'function' && gmap.getZoom() > 16 && typeof gmap.setZoom === 'function') gmap.setZoom(16);
             });
           }
@@ -860,10 +974,8 @@ export function renderGoogleMapItems({ markers = [], lines = [], previewPin = nu
   // 컨테이너 크기 변경(탭 전환·모바일 펼침·재잠금 후 복귀)에 지도 크기 재계산
   setTimeout(() => {
     try {
-      if (gmap && window.google && window.google.maps && window.google.maps.event
-        && typeof window.google.maps.event.trigger === 'function') {
-        window.google.maps.event.trigger(gmap, 'resize');
-      }
+      const ev = getMapsEvent();
+      if (gmap && ev && typeof ev.trigger === 'function') ev.trigger(gmap, 'resize');
     } catch (e) { /* ignore */ }
   }, 60);
 }

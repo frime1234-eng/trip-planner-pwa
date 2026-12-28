@@ -190,6 +190,14 @@ function destroyMapEngines() {
   lastMapFitKey = '';
 }
 
+/** 오류 원인 문구에 API 키 원문이 섞이지 않도록 지우고 길이를 제한한다 (mount-error 표시용 안전장치) */
+function scrubKeyFromText(text) {
+  let s = String(text == null ? '' : text);
+  const key = getGoogleMapsApiKey();
+  if (key && key.length >= 6) s = s.split(key).join('••••••••');
+  return s.slice(0, 240);
+}
+
 function startGoogleMapsLoad() {
   const key = getGoogleMapsApiKey();
   if (!key || MAPS_CONFIG.defaultProvider === 'leaflet' || !isOnline()) return;
@@ -1301,10 +1309,18 @@ function afterRenderPlan() {
     if (!GMapApi.isGoogleMapMountedOn(canvas)) {
       const ok = GMapApi.mountGoogleMap(canvas, cbs);
       if (!ok) {
-        // API 는 로드됐지만 지도 생성에 실패 — 무료 OpenStreetMap 으로 폴백
-        ui.mapEngine = { active: 'leaflet', status: 'error', error: 'Google 지도를 표시하지 못해 무료 OpenStreetMap 지도로 전환했어요.', code: 'mount-error' };
+        // API 는 로드됐지만 지도 생성에 실패 — 원인을 함께 보여 주고 무료 OpenStreetMap 으로 깔끔하게 폴백한다
+        const detail = scrubKeyFromText(GMapApi.getLastMountError ? GMapApi.getLastMountError() : '');
+        const baseError = 'Google 지도를 표시하지 못해 무료 OpenStreetMap 지도로 전환했어요.';
+        ui.mapEngine = {
+          active: 'leaflet', status: 'error',
+          error: detail ? `${baseError} (원인: ${detail})` : baseError,
+          code: 'mount-error',
+        };
+        GMapApi.destroyGoogleMap();
         activeMapEngine = null;
-        if (!overlayOpen && canvas.parentNode) canvas.parentNode.removeChild(canvas);
+        if (overlayOpen) scrubMapCanvasDom(canvas);
+        else if (canvas.parentNode) canvas.parentNode.removeChild(canvas);
         mapCanvasEl = null;
         lastMapFitKey = '';
         toast(ui.mapEngine.error, 'danger', 5000);
