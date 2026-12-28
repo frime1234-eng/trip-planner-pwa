@@ -151,6 +151,7 @@ function telHref(phone) {
 
 let activeMapEngine = null; // 'leaflet' | 'google' | null (현재 캠버스에 마운트된 엔진)
 let mapLoadSeq = 0;         // Google Maps 로드 세대 번호 — 늦게 도착한 이전 결과 무시용
+const MAP_LOADING_TEXT = 'Google Maps 한국어 지도를 불러오는 중…';
 
 /** 지금 실제로 사용 가능한 Google 지도인가 (키 있음 + 온라인 + 로드 성공 + 인증 오류 없음) */
 function hasGoogleMapActive() {
@@ -159,9 +160,32 @@ function hasGoogleMapActive() {
     && GMapApi.isGoogleMapsReady();
 }
 
+/** Leaflet·이전 엔진이 캔버스 DOM 에 남긴 자식·클래스(leaflet-*)·_leaflet_id 를 깨끗하게 비운다 */
+function scrubMapCanvasDom(el) {
+  if (!el) return;
+  if ('innerHTML' in el) el.innerHTML = '';
+  if (el.classList) {
+    for (const cls of Array.from(el.classList)) {
+      if (cls.indexOf('leaflet-') === 0) el.classList.remove(cls);
+    }
+  }
+  if (el._leaflet_id !== undefined) {
+    try { delete el._leaflet_id; } catch (e) { try { el._leaflet_id = undefined; } catch (e2) { /* ignore */ } }
+  }
+}
+
 function destroyMapEngines() {
   MapApi.destroyMap();
   GMapApi.destroyGoogleMap();
+  // 재사용 캔버스(mapCanvasEl)는 Leaflet 이 오염시킨 DOM 째 버리고, 다음 마운트 때 새 노드를 만든다
+  if (mapCanvasEl) {
+    if (mapCanvasEl.parentNode) mapCanvasEl.parentNode.removeChild(mapCanvasEl);
+    scrubMapCanvasDom(mapCanvasEl);
+    mapCanvasEl = null;
+  }
+  // 모바일 전체 화면 지도 캔버스(#mm-map-canvas)도 같은 잔여물 제거
+  const mmCanvas = typeof document !== 'undefined' ? document.getElementById('mm-map-canvas') : null;
+  if (mmCanvas) scrubMapCanvasDom(mmCanvas);
   activeMapEngine = null;
   lastMapFitKey = '';
 }
@@ -940,6 +964,8 @@ function renderMobileMapOverlay(ctx) {
   const day = ctx.day;
   const diagramOn = isDiagramOn();
   const googleOn = hasGoogleMapActive();
+  const googleLoading = ui.mapEngine.status === 'loading';
+  const enginePill = googleOn ? 'Google Maps 한국어' : googleLoading ? 'Google Maps 연결 중…' : 'OpenStreetMap';
   const s = ui.search;
   const rows = ctx.rows;
   const resultsHtml = (s.open && (s.results.length || s.error || s.loading || s.note)) ? `
@@ -976,7 +1002,7 @@ function renderMobileMapOverlay(ctx) {
       <div class="mm-head">
         <button class="btn btn-sm btn-primary" data-action="mobile-map-close">← 일정 목록</button>
         <div class="mm-title">🗺 Day ${day.dayNum} 지도 · ${esc(day.label || formatDateKo(day.date))}</div>
-        <span class="pill ${googleOn ? 'pill-blue' : 'pill-muted'}">${googleOn ? 'Google Maps 한국어' : 'OpenStreetMap'}</span>
+        <span class="pill ${googleOn || googleLoading ? 'pill-blue' : 'pill-muted'}">${enginePill}</span>
       </div>
       <div class="mm-search">
         <div class="map-search-row">
@@ -1006,6 +1032,8 @@ function renderMapPanel(ctx) {
   const day = ctx.day;
   const diagramOn = isDiagramOn();
   const googleOn = hasGoogleMapActive();
+  const googleLoading = ui.mapEngine.status === 'loading';
+  const enginePill = googleOn ? 'Google Maps 한국어' : googleLoading ? 'Google Maps 연결 중…' : 'OpenStreetMap';
   const scopeLabel = ui.mapScope === 'all' ? '전체 일차' : `Day ${day.dayNum}`;
   const s = ui.search;
   let bodyHtml = '';
@@ -1042,12 +1070,14 @@ function renderMapPanel(ctx) {
     : `${SEARCH_LIMITATION_NOTICE} · Nominatim 공개 서버(초당 1회 제한, 결과 캐시) · 개인 주소·예약정보는 검색어에 넣지 마세요.`;
   const attribution = googleOn
     ? '지도 © Google · 온라인 전용 · 점선 = 직선 연결, 실선 = 경로 조회 결과 · 핀을 누르면 장소 정보창이 열립니다'
-    : '지도 © OpenStreetMap contributors · 온라인 전용(타일 오프라인 저장 없음) · 점선 = 직선 연결, 실선 = 경로 조회 결과 · 핀을 누르면 장소 상세가 열립니다';
+    : googleLoading
+      ? '지도 © Google · 온라인 전용 · Google Maps 한국어 지도를 준비하고 있습니다'
+      : '지도 © OpenStreetMap contributors · 온라인 전용(타일 오프라인 저장 없음) · 점선 = 직선 연결, 실선 = 경로 조회 결과 · 핀을 누르면 장소 상세가 열립니다';
 
   return `
     <section class="map-panel${ui.mapCollapsed ? ' is-collapsed' : ''}" id="map-panel">
       <div class="map-head">
-        <div class="map-head-title">🗺 지도 <span class="pill pill-muted">${esc(scopeLabel)}</span> <span class="pill ${googleOn ? 'pill-blue' : 'pill-muted'}">${googleOn ? 'Google Maps 한국어' : 'OpenStreetMap'}</span></div>
+        <div class="map-head-title">🗺 지도 <span class="pill pill-muted">${esc(scopeLabel)}</span> <span class="pill ${googleOn || googleLoading ? 'pill-blue' : 'pill-muted'}">${enginePill}</span></div>
         <button class="icon-btn map-head-collapse-btn" data-action="toggle-map">${ui.mapCollapsed ? '펼치기 ▼' : '접기 ▲'}</button>
         <button class="icon-btn${ui.mapScope === 'day' ? ' is-active' : ''}" data-action="map-scope" data-scope="day">이 일차</button>
         <button class="icon-btn${ui.mapScope === 'all' ? ' is-active' : ''}" data-action="map-scope" data-scope="all">전체</button>
@@ -1063,7 +1093,7 @@ function renderMapPanel(ctx) {
         ${resultsHtml}
         ${previewHtml}
         ${ui.mapEngine.status === 'error' && ui.mapEngine.error ? `<div class="map-tile-warning">⚠ ${esc(ui.mapEngine.error)}</div>` : ''}
-        ${ui.mapEngine.status === 'loading' ? '<div class="map-tile-warning">Google Maps 한국어 지도를 불러오는 중… 그동안 무료 OpenStreetMap 지도로 보여 줍니다.</div>' : ''}
+        ${googleLoading && diagramOn ? `<div class="map-tile-warning">${esc(MAP_LOADING_TEXT)}</div>` : ''}
         ${ui.tileWarning && !diagramOn ? `<div class="map-tile-warning">🛜 배경 지도 타일을 불러오지 못했어요(오프라인일 수 있음). 핀·동선은 그대로 보이며, <button class="btn btn-sm" data-action="toggle-diagram">순서도</button>로도 볼 수 있어요.</div>` : ''}
         <div id="map-canvas-slot" class="map-canvas-slot"${diagramOn ? ' hidden' : ''}></div>
         <div id="map-diagram-slot" class="map-diagram-wrap"${diagramOn ? '' : ' hidden'}>${bodyHtml}</div>
@@ -1196,10 +1226,7 @@ function afterRenderPlan() {
   const narrow = typeof window !== 'undefined' && window.innerWidth < 860;
   // 모바일에서는 일정 화면의 지도 패널을 숨기므로(전체 화면 지도 사용) 지도 엔진을 마운트하지 않는다
   if (narrow && !overlayOpen) {
-    MapApi.destroyMap();
-    GMapApi.destroyGoogleMap();
-    activeMapEngine = null;
-    lastMapFitKey = '';
+    if (activeMapEngine || mapCanvasEl) destroyMapEngines();
     return;
   }
   const slot = document.getElementById(overlayOpen ? 'mm-map-canvas' : 'map-canvas-slot');
@@ -1212,14 +1239,26 @@ function afterRenderPlan() {
   }
   if (!ctx) return;
 
+  // Google Maps 로딩 중에는 Leaflet(OpenStreetMap)을 먼저 마운트하지 않고 안내 플레이스홀더만 보여 준다.
+  // 로드가 ready 로 끝나면 startGoogleMapsLoad → destroyMapEngines → scheduleRender 로 깨끗한 새 캔버스에 Google 지도를 마운트하고,
+  // error 로 끝날 때만 아래 Leaflet 폴백으로 내려온다.
+  if (ui.mapEngine.status === 'loading') {
+    if (activeMapEngine || mapCanvasEl) destroyMapEngines();
+    slot.innerHTML = '';
+    const ph = document.createElement('div');
+    ph.className = 'map-loading-placeholder';
+    ph.setAttribute('role', 'status');
+    ph.textContent = MAP_LOADING_TEXT;
+    slot.appendChild(ph);
+    activeMapEngine = null;
+    lastMapFitKey = '';
+    return;
+  }
+
   const engine = hasGoogleMapActive() ? 'google' : 'leaflet';
   if (activeMapEngine && activeMapEngine !== engine) {
     // 엔진 전환(Leaflet ↔ Google) — 이전 지도와 캠버스 DOM 잔여물을 모두 정리
-    MapApi.destroyMap();
-    GMapApi.destroyGoogleMap();
-    if (mapCanvasEl && mapCanvasEl.parentNode) mapCanvasEl.parentNode.removeChild(mapCanvasEl);
-    mapCanvasEl = null;
-    lastMapFitKey = '';
+    destroyMapEngines();
   }
   // 전체 화면 지도는 #mm-map-canvas 자체를, 데스크톱은 재사용 캔버스를 슬롯에 넣는다
   let canvas;

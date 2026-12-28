@@ -1,7 +1,7 @@
 // js/schema.js — 앱 전역 상수 · 스키마 버전 · 카테고리/모드 정의
 // (공유 여행 플래너 PWA · Phase 1 MVP · schemaVersion trip-planner-v1.1)
 
-export const APP_VERSION = '1.4.2';
+export const APP_VERSION = '1.4.3';
 export const SCHEMA_VERSION = 'trip-planner-v1.1';
 export const DB_NAME = 'trip_planner_v1';
 // v2: 다중 여행 스냅샷 저장소('trips') 추가 (기존 단일 여행 데이터는 자동 마이그레이션)
