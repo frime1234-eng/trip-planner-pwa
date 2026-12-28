@@ -908,3 +908,66 @@ details.adv-coords[open] > summary { margin-bottom: 4px; }
 .rate-box .rb-src { margin-top: 4px; font-size: 10.5px; line-height: 1.25; }
 .rate-box .rb-src.is-auto { color: var(--ok); }
 .rate-box .rb-src.is-sample { color: var(--warn); }
+
+/* ---------- v1.7.0: 지도 POI 상세 시트 (PC 좌측 패널 / 모바일 하단 시트) + 사진 라이트박스 ---------- */
+.poi-sheet { display: flex; flex-direction: column; background: var(--surface); min-width: 0; }
+.poi-head { display: flex; align-items: flex-start; gap: 8px; padding: 10px 12px 8px; border-bottom: 1px solid var(--line); }
+.poi-head-main { flex: 1 1 auto; min-width: 0; }
+.poi-name { font-size: 16px; font-weight: 800; letter-spacing: -.01em; overflow-wrap: anywhere; }
+.poi-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 8px; margin-top: 4px; font-size: 12px; color: var(--text-2); font-weight: 650; }
+.poi-rating { color: var(--accent); font-weight: 750; }
+.poi-price-level, .poi-price-range { background: var(--surface-3); border-radius: 999px; padding: 1px 7px; font-size: 11.5px; }
+.poi-addr { margin-top: 4px; font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.poi-actions { display: flex; gap: 6px; flex-wrap: wrap; padding: 8px 12px 0; }
+.poi-actions .btn { text-decoration: none; }
+.poi-price-note { padding: 4px 12px 0; }
+.poi-tabs { display: flex; gap: 4px; padding: 6px 10px 0; border-bottom: 1px solid var(--line); background: var(--surface); position: sticky; top: 0; z-index: 2; }
+.poi-body { padding: 10px 12px 14px; }
+.poi-loading { padding: 10px 2px; }
+.poi-rows { display: flex; flex-direction: column; gap: 8px; }
+.poi-row { display: grid; grid-template-columns: 62px minmax(0, 1fr); gap: 8px; font-size: 12.5px; }
+.poi-label { color: var(--muted); font-weight: 700; font-size: 12px; }
+.poi-val { min-width: 0; overflow-wrap: anywhere; }
+.poi-val a { color: var(--accent); }
+.poi-open { display: inline-block; font-size: 11.5px; font-weight: 800; padding: 1px 7px; border-radius: 999px; }
+.poi-open.is-open { background: var(--ok-soft); color: var(--ok); }
+.poi-open.is-closed { background: var(--danger-soft); color: var(--danger); }
+.poi-today { margin-top: 3px; font-weight: 650; }
+.poi-hours-details { margin-top: 4px; }
+.poi-hours-details > summary { cursor: pointer; font-size: 12px; font-weight: 700; color: var(--accent); }
+.poi-week { margin-top: 4px; font-size: 12px; line-height: 1.55; color: var(--text-2); }
+.poi-summary { border: 1px solid var(--line); background: var(--surface-2); border-radius: 12px; padding: 8px 10px; margin-bottom: 8px; }
+.poi-summary-title { font-size: 12px; font-weight: 800; color: var(--accent); margin-bottom: 3px; }
+.poi-summary-text { font-size: 13px; line-height: 1.5; color: var(--text-2); }
+.poi-review { border-bottom: 1px solid var(--line); padding: 8px 0; }
+.poi-review:last-of-type { border-bottom: 0; }
+.poi-review-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; font-size: 12px; }
+.poi-stars { color: #f59e0b; letter-spacing: 1px; font-size: 12.5px; }
+.poi-review-author { font-weight: 750; }
+.poi-review-author a { color: inherit; }
+.poi-review-time { color: var(--muted); font-size: 11.5px; }
+.poi-review-text { margin-top: 3px; font-size: 12.5px; line-height: 1.5; color: var(--text-2); overflow-wrap: anywhere; white-space: pre-line; }
+.poi-reviews-note { margin-top: 8px; }
+.poi-photo-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; margin-top: 8px; }
+.poi-photo { margin: 0; border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: var(--surface-2); }
+.poi-photo-btn { display: block; width: 100%; padding: 0; border: 0; background: transparent; cursor: zoom-in; }
+.poi-photo-img { display: block; width: 100%; aspect-ratio: 4 / 3; object-fit: cover; }
+.poi-photo-credit { padding: 3px 6px 5px; font-size: 10.5px; color: var(--muted); line-height: 1.3; overflow-wrap: anywhere; }
+.poi-photo-credit a { color: var(--muted); text-decoration: underline; }
+.poi-sheet-mobile { flex: 0 0 auto; max-height: 46vh; overflow-y: auto; border-top: 1px solid var(--line); border-radius: 16px 16px 0 0; }
+@media (min-width: 860px) {
+  .poi-sheet { flex: 1 1 auto; }
+}
+
+/* 사진 라이트박스 (전체 화면 오버레이) */
+.poi-lightbox { position: fixed; inset: 0; z-index: 220; background: rgba(2, 6, 23, .92); display: flex; align-items: center; justify-content: center; padding: 48px 12px; }
+.poi-lb-stage { margin: 0; max-width: min(92vw, 980px); max-height: 100%; display: flex; flex-direction: column; align-items: center; gap: 8px; }
+.poi-lb-img { display: block; max-width: 100%; max-height: 74dvh; object-fit: contain; border-radius: 10px; background: #000; box-shadow: 0 10px 40px rgba(0, 0, 0, .5); }
+.poi-lb-meta { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; justify-content: center; color: #e2e8f0; font-size: 12.5px; text-align: center; }
+.poi-lb-count { font-weight: 800; font-variant-numeric: tabular-nums; }
+.poi-lb-credit a { color: #93c5fd; }
+.poi-lb-btn { position: absolute; border: 1px solid rgba(255, 255, 255, .3); background: rgba(15, 23, 42, .65); color: #fff; border-radius: 999px; width: 42px; height: 42px; font-size: 22px; line-height: 1; display: inline-flex; align-items: center; justify-content: center; cursor: pointer; }
+.poi-lb-btn:hover { background: rgba(15, 23, 42, .9); }
+.poi-lb-close { top: 12px; right: 12px; font-size: 16px; }
+.poi-lb-prev { left: 10px; top: 50%; transform: translateY(-50%); }
+.poi-lb-next { right: 10px; top: 50%; transform: translateY(-50%); }

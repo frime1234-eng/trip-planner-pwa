@@ -57,6 +57,37 @@ export const PLACES_DETAIL_FIELDS = Object.freeze([
 ]);
 export const PLACES_DETAIL_FIELD_MASK = PLACES_DETAIL_FIELDS.join(',');
 
+// v1.7.0: 지도 POI 아이콘 클릭 → 장소 상세 시트 「개요」 탭 필드.
+// Enterprise SKU 까지만 요청한다 — reviews(Enterprise + Atmosphere)는 절대 포함하지 않는다!
+// (photos 참조 목록은 추가 과금 없이 받아 두어 사진 탭 개수 배지에만 쓰고, 사진 탭을 누를 때만 이미지를 불러온다)
+export const PLACES_OVERVIEW_FIELDS = Object.freeze([
+  'id',
+  'displayName',
+  'formattedAddress',
+  'nationalPhoneNumber',
+  'internationalPhoneNumber',
+  'websiteUri',
+  'regularOpeningHours',
+  'currentOpeningHours',
+  'rating',
+  'userRatingCount',
+  'priceLevel',
+  'priceRange',
+  'googleMapsUri',
+  'primaryTypeDisplayName',
+  'location',
+  'photos',
+]);
+export const PLACES_OVERVIEW_FIELD_MASK = PLACES_OVERVIEW_FIELDS.join(',');
+
+// v1.7.0: 「리뷰」 탭을 눌렀을 때만 호출 — Enterprise + Atmosphere SKU (id · reviews · reviewSummary)
+export const PLACES_REVIEW_FIELDS = Object.freeze(['id', 'reviews', 'reviewSummary']);
+export const PLACES_REVIEW_FIELD_MASK = PLACES_REVIEW_FIELDS.join(',');
+
+export const POI_MAX_REVIEWS = 5;
+export const POI_MAX_PHOTOS = 10;
+export const PLACE_PHOTO_MAX_WIDTH_PX = 800;
+
 export const GOOGLE_MAPS_INIT_CALLBACK = '__tpGmapsInit';
 export const GOOGLE_AUTH_FAILURE_MESSAGE =
   'Google Maps 키 인증에 실패했어요. 키의 웹사이트 제한(https://frime1234-eng.github.io/*)과 결제 계정 등록을 확인하세요. 지금은 오프라인 순서도로 표시합니다.';
@@ -101,6 +132,8 @@ function writeCache(key, obj) {
 export function clearGooglePlacesCache() {
   memCache.delete(GOOGLE_SEARCH_CACHE_KEY);
   memCache.delete(GOOGLE_DETAIL_CACHE_KEY);
+  overviewMemCache.clear();
+  reviewsMemCache.clear();
   try {
     if (typeof localStorage !== 'undefined' && localStorage) {
       localStorage.removeItem(GOOGLE_SEARCH_CACHE_KEY);
@@ -108,6 +141,10 @@ export function clearGooglePlacesCache() {
     }
   } catch (e) { /* ignore */ }
 }
+
+// v1.7.0: POI 상세 시트(개요·리뷰)는 placeId 별 메모리 캐시만 사용한다(localStorage 에 남기지 않음)
+const overviewMemCache = new Map();
+const reviewsMemCache = new Map();
 
 // ---------- 1) 스크립트 URL · 동적 로더 ----------
 
@@ -578,6 +615,263 @@ export async function fetchPlaceDetails(placeId, { apiKey, language, fetchImpl }
   }
 }
 
+// ---------- 2.5) v1.7.0: POI 상세 시트 — 개요(Enterprise) / 리뷰(Enterprise+Atmosphere) / 사진 ----------
+
+function placeResourcePath(placeId) {
+  const raw = String(placeId || '').trim();
+  if (raw.startsWith('places/')) return raw.split('/').map((seg) => encodeURIComponent(seg)).join('/');
+  return `places/${encodeURIComponent(raw)}`;
+}
+
+/** 개요 탭 요청 — Enterprise SKU 까지 (reviews 미포함) */
+export function buildPlaceOverviewRequest(placeId, { apiKey, language } = {}) {
+  const key = String(apiKey || getGoogleMapsApiKey() || '').trim();
+  const params = new URLSearchParams();
+  params.set('languageCode', language || MAPS_CONFIG.language || 'ko');
+  return {
+    url: `${PLACES_API_BASE}/${placeResourcePath(placeId)}?${params.toString()}`,
+    method: 'GET',
+    headers: {
+      'X-Goog-Api-Key': key,
+      'X-Goog-FieldMask': PLACES_OVERVIEW_FIELD_MASK,
+    },
+    body: null,
+  };
+}
+
+/** 리뷰 탭 요청 — Enterprise + Atmosphere SKU (id · reviews · reviewSummary) */
+export function buildPlaceReviewsRequest(placeId, { apiKey, language } = {}) {
+  const key = String(apiKey || getGoogleMapsApiKey() || '').trim();
+  const params = new URLSearchParams();
+  params.set('languageCode', language || MAPS_CONFIG.language || 'ko');
+  return {
+    url: `${PLACES_API_BASE}/${placeResourcePath(placeId)}?${params.toString()}`,
+    method: 'GET',
+    headers: {
+      'X-Goog-Api-Key': key,
+      'X-Goog-FieldMask': PLACES_REVIEW_FIELD_MASK,
+    },
+    body: null,
+  };
+}
+
+const PRICE_LEVEL_LABELS = Object.freeze({
+  PRICE_LEVEL_FREE: '무료',
+  PRICE_LEVEL_INEXPENSIVE: '저렴 (₩)',
+  PRICE_LEVEL_MODERATE: '보통 (₩₩)',
+  PRICE_LEVEL_EXPENSIVE: '비쌈 (₩₩₩)',
+  PRICE_LEVEL_VERY_EXPENSIVE: '매우 비쌈 (₩₩₩₩)',
+});
+
+/** priceLevel enum → 한국어 등급 표시 (모르는 값은 빈 문자열) */
+export function formatPriceLevel(level) {
+  const k = String(level || '').trim().toUpperCase();
+  if (!k) return '';
+  if (PRICE_LEVEL_LABELS[k]) return PRICE_LEVEL_LABELS[k];
+  const short = k.replace(/^PRICE_LEVEL_/, '');
+  return PRICE_LEVEL_LABELS[`PRICE_LEVEL_${short}`] || '';
+}
+
+function formatMoney(m) {
+  if (!m || typeof m !== 'object') return '';
+  const cc = String(m.currencyCode || '').toUpperCase();
+  let num = NaN;
+  if (m.units != null) num = Number(m.units);
+  else if (m.amountMicros != null) num = Number(m.amountMicros) / 1e6;
+  if (!Number.isFinite(num) || num < 0) return '';
+  const digits = ['IDR', 'KRW', 'JPY', 'VND', 'TWD'].includes(cc) ? 0 : 2;
+  try {
+    return new Intl.NumberFormat(cc === 'IDR' ? 'id-ID' : 'ko-KR', { style: 'currency', currency: cc, maximumFractionDigits: digits, minimumFractionDigits: digits }).format(num);
+  } catch (e) {
+    return cc ? `${cc} ${num.toLocaleString('ko-KR')}` : String(num.toLocaleString('ko-KR'));
+  }
+}
+
+/** priceRange { startPrice, endPrice } → 'Rp 50.000 ~ Rp 150.000' 같은 표시 */
+export function formatPriceRange(range) {
+  if (!range || typeof range !== 'object') return '';
+  const start = formatMoney(range.startPrice);
+  const end = formatMoney(range.endPrice);
+  if (start && end && start !== end) return `${start} ~ ${end}`;
+  return start || end || '';
+}
+
+const KOREAN_WEEKDAYS = ['일요일', '월요일', '화요일', '수요일', '목요일', '금요일', '토요일'];
+
+function parseAuthorAttributions(list) {
+  return (Array.isArray(list) ? list : []).map((a) => ({
+    displayName: String((a && a.displayName) || '').trim(),
+    uri: /^https?:\/\//i.test(String((a && a.uri) || '')) ? String(a.uri) : '',
+    photoUri: /^https?:\/\//i.test(String((a && a.photoUri) || '')) ? String(a.photoUri) : '',
+  })).filter((a) => a.displayName || a.uri);
+}
+
+export function parsePlaceOverviewResponse(data, { now = new Date() } = {}) {
+  const p = data || {};
+  const loc = p.location || {};
+  const lat = Number(loc.latitude);
+  const lng = Number(loc.longitude);
+  const cur = p.currentOpeningHours || {};
+  const reg = p.regularOpeningHours || {};
+  const regularWeekday = Array.isArray(reg.weekdayDescriptions) ? reg.weekdayDescriptions.filter((x) => typeof x === 'string') : [];
+  const curWeekday = Array.isArray(cur.weekdayDescriptions) ? cur.weekdayDescriptions.filter((x) => typeof x === 'string') : [];
+  const weekday = curWeekday.length ? curWeekday : regularWeekday;
+  const openNowRaw = cur.openNow != null ? cur.openNow : reg.openNow;
+  const openNow = typeof openNowRaw === 'boolean' ? openNowRaw : null;
+  let todayName = '';
+  try { todayName = KOREAN_WEEKDAYS[new Date(now).getDay()] || ''; } catch (e) { todayName = ''; }
+  const todayHours = todayName ? (weekday.find((line) => line.startsWith(todayName)) || '') : '';
+  const photos = (Array.isArray(p.photos) ? p.photos : []).filter((ph) => ph && ph.name).map((ph) => ({
+    name: String(ph.name),
+    widthPx: Number.isFinite(Number(ph.widthPx)) ? Number(ph.widthPx) : null,
+    heightPx: Number.isFinite(Number(ph.heightPx)) ? Number(ph.heightPx) : null,
+    authorAttributions: parseAuthorAttributions(ph.authorAttributions),
+  }));
+  const rating = p.rating != null && Number.isFinite(Number(p.rating)) ? Number(p.rating) : null;
+  const count = p.userRatingCount != null && Number.isFinite(Number(p.userRatingCount)) ? Number(p.userRatingCount) : null;
+  return {
+    placeId: p.id || '',
+    name: textOf(p.displayName),
+    formattedAddress: p.formattedAddress || '',
+    lat: Number.isFinite(lat) ? lat : null,
+    lng: Number.isFinite(lng) ? lng : null,
+    phone: p.nationalPhoneNumber || p.internationalPhoneNumber || '',
+    nationalPhoneNumber: p.nationalPhoneNumber || '',
+    internationalPhoneNumber: p.internationalPhoneNumber || '',
+    websiteUri: p.websiteUri || p.websiteURI || '',
+    googleMapsURI: p.googleMapsUri || p.googleMapsURI || '',
+    weekdayDescriptions: weekday,
+    regularWeekdayDescriptions: regularWeekday,
+    openingHoursText: weekday.join('\n'),
+    openNow,
+    todayHours,
+    rating,
+    userRatingCount: count,
+    priceLevel: p.priceLevel || '',
+    priceLevelLabel: formatPriceLevel(p.priceLevel),
+    priceRange: p.priceRange || null,
+    priceRangeLabel: formatPriceRange(p.priceRange),
+    primaryType: textOf(p.primaryTypeDisplayName) || String(p.primaryType || ''),
+    photoName: photos.length ? photos[0].name : '',
+    photos,
+  };
+}
+
+export function parsePlaceReviewsResponse(data) {
+  const p = data || {};
+  const list = Array.isArray(p.reviews) ? p.reviews : [];
+  const reviews = list.slice(0, POI_MAX_REVIEWS).map((r) => {
+    const author = (r && r.authorAttribution) || {};
+    const ratingNum = Number(r && r.rating);
+    const stars = Number.isFinite(ratingNum) ? Math.max(0, Math.min(5, Math.round(ratingNum))) : 0;
+    return {
+      authorName: String(author.displayName || 'Google 사용자'),
+      authorUri: /^https?:\/\//i.test(String(author.uri || '')) ? String(author.uri) : '',
+      rating: stars,
+      relativeTime: String((r && (r.relativePublishTimeDescription || r.relativePublishTime)) || ''),
+      text: textOf(r && r.text),
+      publishTime: String((r && r.publishTime) || ''),
+    };
+  });
+  const summaryObj = p.reviewSummary && typeof p.reviewSummary === 'object' ? p.reviewSummary : null;
+  return {
+    placeId: p.id || '',
+    reviews,
+    totalReturned: list.length,
+    summary: summaryObj ? textOf(summaryObj.text) : '',
+    disclosure: summaryObj ? textOf(summaryObj.disclosureText) : '',
+  };
+}
+
+/** 개요 탭 — placeId 별 메모리 캐시. 같은 장소를 다시 열면 재요청하지 않는다. */
+export async function fetchPlaceOverview(placeId, { apiKey, language, fetchImpl } = {}) {
+  const id = String(placeId || '').trim();
+  if (!id) return { ok: false, error: '장소 ID가 없어요.' };
+  const key = String(apiKey || getGoogleMapsApiKey() || '').trim();
+  if (!key) return { ok: false, code: 'no-key', error: 'Google Maps API 키가 설정되지 않았어요.' };
+  const ck = `${MAPS_CONFIG.language || 'ko'}|${id}`;
+  if (overviewMemCache.has(ck)) return { ok: true, details: overviewMemCache.get(ck), cached: true };
+  const req = buildPlaceOverviewRequest(id, { apiKey: key, language });
+  const doFetch = fetchImpl || (typeof fetch === 'function' ? fetch : null);
+  if (!doFetch) return { ok: false, code: 'no-fetch', error: '이 환경에서는 네트워크 검색을 사용할 수 없어요.' };
+  try {
+    const res = await doFetch(req.url, { method: req.method, headers: req.headers });
+    if (!res.ok) {
+      let data = null;
+      try { data = await res.json(); } catch (e) { data = null; }
+      return { ok: false, status: res.status, error: friendlyPlacesError(res.status, data) };
+    }
+    const data = await res.json();
+    const details = parsePlaceOverviewResponse(data);
+    overviewMemCache.set(ck, details);
+    return { ok: true, details, cached: false };
+  } catch (e) {
+    return { ok: false, code: 'network-error', error: `Google 장소 정보 실패: ${e && e.message ? e.message : e}` };
+  }
+}
+
+/** 리뷰 탭 — 누를 때만 호출(Enterprise + Atmosphere). placeId 별 메모리 캐시 · 최대 5개만 사용. */
+export async function fetchPlaceReviews(placeId, { apiKey, language, fetchImpl } = {}) {
+  const id = String(placeId || '').trim();
+  if (!id) return { ok: false, error: '장소 ID가 없어요.' };
+  const key = String(apiKey || getGoogleMapsApiKey() || '').trim();
+  if (!key) return { ok: false, code: 'no-key', error: 'Google Maps API 키가 설정되지 않았어요.' };
+  const ck = `${MAPS_CONFIG.language || 'ko'}|${id}`;
+  if (reviewsMemCache.has(ck)) return { ok: true, data: reviewsMemCache.get(ck), cached: true };
+  const req = buildPlaceReviewsRequest(id, { apiKey: key, language });
+  const doFetch = fetchImpl || (typeof fetch === 'function' ? fetch : null);
+  if (!doFetch) return { ok: false, code: 'no-fetch', error: '이 환경에서는 네트워크 검색을 사용할 수 없어요.' };
+  try {
+    const res = await doFetch(req.url, { method: req.method, headers: req.headers });
+    if (!res.ok) {
+      let data = null;
+      try { data = await res.json(); } catch (e) { data = null; }
+      return { ok: false, status: res.status, error: friendlyPlacesError(res.status, data) };
+    }
+    const data = await res.json();
+    const parsed = parsePlaceReviewsResponse(data);
+    reviewsMemCache.set(ck, parsed);
+    return { ok: true, data: parsed, cached: false };
+  } catch (e) {
+    return { ok: false, code: 'network-error', error: `Google 장소 리뷰 실패: ${e && e.message ? e.message : e}` };
+  }
+}
+
+/** Google 지도에서 요금·상세 보기 링크 — googleMapsUri 우선, 없으면 place_id 기반 검색 URL */
+export function buildGoogleMapsPlaceUrl({ placeId = '', googleMapsURI = '', lat = null, lng = null, name = '' } = {}) {
+  const uri = String(googleMapsURI || '').trim();
+  if (/^https?:\/\//i.test(uri)) return uri;
+  const id = String(placeId || '').trim();
+  if (id) {
+    const params = new URLSearchParams();
+    params.set('api', '1');
+    params.set('query', String(name || '').trim() || (Number.isFinite(lat) && Number.isFinite(lng) ? `${lat},${lng}` : id));
+    params.set('query_place_id', id);
+    return `https://www.google.com/maps/search/?${params.toString()}`;
+  }
+  return googleMapsSearchUrl(Number.isFinite(lat) ? lat : null, Number.isFinite(lng) ? lng : null, name);
+}
+
+/**
+ * 사진 탭 목록 — photos 참조 목록에서 최대 10장만. 썸네일·라이트박스가 같은 maxWidthPx=800 URL 을
+ * 재사용해 장당 사진 API 호출이 1회를 넘지 않게 한다.
+ */
+export function buildPoiPhotoList(photos, apiKey, { maxPhotos = POI_MAX_PHOTOS, maxWidthPx = PLACE_PHOTO_MAX_WIDTH_PX } = {}) {
+  const key = String(apiKey == null ? (getGoogleMapsApiKey() || '') : apiKey).trim();
+  const arr = Array.isArray(photos) ? photos : [];
+  return arr.slice(0, Math.max(0, maxPhotos)).map((p) => {
+    const name = p && p.name ? String(p.name) : '';
+    const url = buildPlacePhotoUrl(name, key, { maxWidthPx });
+    return {
+      name,
+      url,
+      widthPx: p && p.widthPx != null ? p.widthPx : null,
+      heightPx: p && p.heightPx != null ? p.heightPx : null,
+      authorAttributions: Array.isArray(p && p.authorAttributions) ? p.authorAttributions : [],
+    };
+  }).filter((p) => p.url);
+}
+
 // ---------- 3) Google Maps 지도 컨트롤러 (번호 핀 · 동선 · InfoWindow) ----------
 
 let gmap = null;
@@ -588,6 +882,9 @@ let gmapInfoWindow = null;
 let gmapPreviewMarker = null;
 let gmapSearchMarker = null; // v1.5.1: 검색 결과 미리보기 핀 — 번호 핀·임시 핀과 분리 관리
 let gmapSearchInfo = null;
+let gmapPoiMarker = null; // v1.7.0: 지도 POI 아이콘 클릭 시 장미색 미리보기 핀
+let gmapPoiPreview = null; // { placeId, lat, lng }
+let gmapPoiClickEnabled = true; // 명시적 좌표 찍기 모드(📍 핀 찍기)에서는 app.js 가 false 로 끈다
 let gmapCallbacks = {};
 let lastMountError = '';
 
@@ -711,6 +1008,7 @@ export function buildSearchInfoWindowHtml(place = {}) {
     <div class="giw-actions">
       <button class="btn btn-sm btn-primary" data-action="search-iw-add"${idxAttr}>＋ 이 날 일정에 추가</button>
       <button class="btn btn-sm" data-action="search-iw-detail"${idxAttr}>${d ? '상세 접기' : '상세 보기'}</button>
+      <button class="btn btn-sm" data-action="search-iw-poi"${idxAttr}>상세·리뷰·사진 보기</button>
       <a class="btn btn-sm" href="${esc(mapUrl)}" target="_blank" rel="noopener">Google 지도</a>
       <a class="btn btn-sm" href="${esc(klookSearchUrl(name))}" target="_blank" rel="noopener">클룩</a>
     </div>
@@ -774,11 +1072,13 @@ export function destroyGoogleMap() {
   }
   if (gmapPreviewMarker) removeMarker(gmapPreviewMarker);
   if (gmapSearchMarker) removeMarker(gmapSearchMarker);
+  if (gmapPoiMarker) removeMarker(gmapPoiMarker);
   if (gmapInfoWindow && typeof gmapInfoWindow.close === 'function') {
     try { gmapInfoWindow.close(); } catch (e) { /* ignore */ }
   }
   gmap = null; gmapMountedEl = null; gmapMarkers = []; gmapPolylines = [];
-  gmapInfoWindow = null; gmapPreviewMarker = null; gmapSearchMarker = null; gmapSearchInfo = null; gmapCallbacks = {};
+  gmapInfoWindow = null; gmapPreviewMarker = null; gmapSearchMarker = null; gmapSearchInfo = null;
+  gmapPoiMarker = null; gmapPoiPreview = null; gmapCallbacks = {};
 }
 
 function removeMarker(mk) {
@@ -907,7 +1207,7 @@ export function mountGoogleMap(el, cbs = {}) {
     mapTypeControl: false,
     streetViewControl: false,
     fullscreenControl: false,
-    clickableIcons: false,
+    clickableIcons: true, // v1.7.0: 지도 위 기본 장소(POI) 아이콘 클릭 → 상세 시트
   };
   // v1.4.4: mapId 는 MAPS_CONFIG.mapId 가 설정된 경우에만 쓴다.
   // 예전처럼 DEMO_MAP_ID 를 강제하면 벡터(웹GL) 지도 경로로 가서 환경에 따라 생성이 실패하고
@@ -933,6 +1233,21 @@ export function mountGoogleMap(el, cbs = {}) {
   if (typeof gmap.addListener === 'function') {
     gmap.addListener('click', (e) => {
       const p = readLatLng(e && e.latLng);
+      const placeId = e && e.placeId ? String(e.placeId) : '';
+      // v1.7.0: 기본 장소(POI) 아이콘 클릭 — Google 기본 빈 말풍선을 막고(e.stop) 상세 시트를 연다.
+      // 명시적 좌표 찍기 모드(gmapPoiClickEnabled=false)에서는 기존 지도 클릭 좌표 찍기로 넘긴다.
+      if (placeId && gmapPoiClickEnabled) {
+        if (typeof e.stop === 'function') {
+          try { e.stop(); } catch (err) { /* ignore */ }
+        }
+        const lat = p ? Number(p.lat.toFixed(6)) : null;
+        const lng = p ? Number(p.lng.toFixed(6)) : null;
+        if (lat != null && lng != null) {
+          showPoiPreviewPin({ placeId, lat, lng, title: '선택한 장소' });
+        }
+        if (typeof gmapCallbacks.onPoiClick === 'function') gmapCallbacks.onPoiClick({ placeId, lat, lng });
+        return;
+      }
       if (!p) return;
       if (typeof gmapCallbacks.onMapClick === 'function') {
         gmapCallbacks.onMapClick({ lat: Number(p.lat.toFixed(6)), lng: Number(p.lng.toFixed(6)) });
@@ -981,14 +1296,51 @@ export function getGoogleMapSearchPreviewState() {
   };
 }
 
+// ---------- v1.7.0: POI 클릭 미리보기 핀 ----------
+
+/** 명시적 좌표 찍기 모드(📍 핀 찍기)에서는 false — POI 클릭을 기존 지도 클릭으로 넘긴다 */
+export function setGoogleMapPoiClickEnabled(enabled) {
+  gmapPoiClickEnabled = !!enabled;
+}
+
+export function getGoogleMapPoiPreviewState() {
+  return {
+    hasMarker: !!gmapPoiMarker,
+    preview: gmapPoiPreview ? { ...gmapPoiPreview } : null,
+  };
+}
+
+/** 장미색 POI 미리보기 핀 (#E11D48) — 검색 미리보기 핀과 같은 별도 관리(번호 핀·임시 핀과 분리) */
+function showPoiPreviewPin(pin = {}) {
+  const lat = Number(pin.lat);
+  const lng = Number(pin.lng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  if (gmapPoiMarker) { removeMarker(gmapPoiMarker); gmapPoiMarker = null; }
+  gmapPoiPreview = { placeId: pin.placeId || '', lat, lng };
+  if (!gmap) return null;
+  const mk = makeMarker({
+    lat, lng,
+    label: '📍',
+    color: '#E11D48',
+    title: pin.title || '선택한 장소',
+  }, {
+    preview: true,
+    searchPreview: true,
+    onClick: () => { if (typeof gmapCallbacks.onPoiPinClick === 'function') gmapCallbacks.onPoiPinClick(gmapPoiPreview); },
+  });
+  gmapPoiMarker = mk;
+  return mk;
+}
+
 /**
  * Google 지도에 번호 핀·순서 Polyline·임시 핀·검색 미리보기 핀을 그린다. 데이터 모양은 map.js 의 buildDayMapData 와 동일.
  * markers: [{ stopId, lat, lng, label, color, title, name, timeText, memo, googleMapsURI, rating, userRatingCount, selected, small }]
  * lines:   [{ points:[[lat,lng],...], solid, color }]
  * previewPin: 지도를 눌러 찍은 임시 핀(드래그 가능·호박색)
  * searchPin:  v1.5.1 검색 결과 미리보기 핀(장미색·별도 관리) — panTo+줌, InfoWindow 자동 열기
+ * poiPin:     v1.7.0 지도 POI 아이콘 클릭 미리보기 핀(장미색) — 시트가 열려 있는 동안 유지, panTo 없음
  */
-export function renderGoogleMapItems({ markers = [], lines = [], previewPin = null, searchPin = null, fit = true } = {}) {
+export function renderGoogleMapItems({ markers = [], lines = [], previewPin = null, searchPin = null, poiPin = null, fit = true } = {}) {
   if (!gmap || !isGoogleMapsReady()) return;
   const mapsApi = getMapsApi();
   if (!mapsApi) return;
@@ -997,7 +1349,9 @@ export function renderGoogleMapItems({ markers = [], lines = [], previewPin = nu
   for (const ln of gmapPolylines) { try { if (typeof ln.setMap === 'function') ln.setMap(null); } catch (e) { /* ignore */ } }
   if (gmapPreviewMarker) { removeMarker(gmapPreviewMarker); gmapPreviewMarker = null; }
   if (gmapSearchMarker) { removeMarker(gmapSearchMarker); gmapSearchMarker = null; }
+  if (gmapPoiMarker) { removeMarker(gmapPoiMarker); gmapPoiMarker = null; }
   gmapSearchInfo = null;
+  gmapPoiPreview = null;
   if (gmapInfoWindow && typeof gmapInfoWindow.close === 'function') { try { gmapInfoWindow.close(); } catch (e) { /* ignore */ } }
   gmapMarkers = [];
   gmapPolylines = [];
@@ -1073,6 +1427,11 @@ export function renderGoogleMapItems({ markers = [], lines = [], previewPin = nu
       }
       if (searchPin.openInfo !== false) openSearchInfoWindow(sm);
     }
+  }
+
+  // v1.7.0: POI 클릭 미리보기 핀 — 시트가 열려 있는 동안 같은 좌표에 장미색 핀 유지 (panTo 없음)
+  if (poiPin && Number.isFinite(Number(poiPin.lat)) && Number.isFinite(Number(poiPin.lng))) {
+    showPoiPreviewPin({ placeId: poiPin.placeId || '', lat: Number(poiPin.lat), lng: Number(poiPin.lng), title: poiPin.title || poiPin.name || '선택한 장소' });
   }
 
   // 임시 핀 (드래그 가능)

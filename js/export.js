@@ -7,7 +7,7 @@
 //  · A/B 대안 중 채택안만 출력
 //  · 지도 타일이 실패해도 인쇄 가능 (지도 이미지 없이 텍스트만 사용)
 
-import { SCHEMA_VERSION, CATS, LEG_MODES } from './schema.js';
+import { APP_VERSION, SCHEMA_VERSION, CATS, LEG_MODES } from './schema.js';
 import {
   computeItinerary, formatDateKo, formatMonthDay, formatTimeWithDay, formatDuration,
   formatDistance, formatDateTimeInTz, nowInTz, tzAbbr, addDays, effectiveDurationMin, travelModeForLegMode,
@@ -383,7 +383,7 @@ export function buildCompanionHtml(store, { generatedAt = new Date() } = {}) {
 </header>
 ${bodyInner}
 <footer>
-  <div>대위의 공유 여행 플래너 v1.6.0 이 오프라인에서 생성한 동행자용 단일 HTML 일정표입니다. A/B 대안 중 채택안만 담았습니다.</div>
+  <div>대위의 공유 여행 플래너 v${esc(APP_VERSION)} 이 오프라인에서 생성한 동행자용 단일 HTML 일정표입니다. A/B 대안 중 채택안만 담았습니다.</div>
   <div class="attribution">지도 링크는 Google Maps 로 열리며 온라인 연결이 필요합니다. 영업시간·셔틀 조건은 방문 전에 다시 확인해 주세요.</div>
 </footer>
 ${script}

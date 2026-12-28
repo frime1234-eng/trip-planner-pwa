@@ -80,6 +80,7 @@ const ui = {
   mobileMapStopId: null,
   tripsCache: null,
   mmDetail: null,
+  poi: null, // v1.7.0: 지도 POI 상세 시트 상태 (개요·리뷰·사진 지연 로딩 + 라이트박스 + placeId 별 캐시)
 };
 
 const esc = escHtml;
@@ -1153,7 +1154,7 @@ function renderMobileMapOverlay(ctx) {
         <div id="mm-map-canvas" class="mm-map-canvas"${diagramOn ? ' hidden' : ''}></div>
         <div id="mm-diagram-slot" class="map-diagram-wrap"${diagramOn ? '' : ' hidden'}>${diagramOn ? buildDayDiagramHtml(ctx) : ''}</div>
       </div>
-      ${renderMobileSearchSheetHtml()}
+      ${ui.poi ? renderPoiDetailSheetHtml({ mobile: true }) : renderMobileSearchSheetHtml()}
       <div class="mm-carousel" id="mm-carousel" aria-label="일정 순서 카드 (가로 스와이프)">${cards || '<div class="hint" style="padding:12px">이 날은 장소가 없어요.</div>'}</div>
     </div>`;
 }
@@ -1177,6 +1178,9 @@ function renderMapPanel(ctx) {
     bodyHtml = ui.mapScope === 'all' ? buildAllDiagramHtml() : buildDayDiagramHtml(ctx);
   }
   const resultsHtml = renderMapSearchResultsHtml();
+  // v1.7.0: PC 는 지도 왼쪽 패널(map-search-col) 안에, 모바일은 전체 화면 지도 오버레이 하단 시트에 POI 상세를 표시
+  const narrowScreen = typeof window !== 'undefined' && window.innerWidth < 860;
+  const poiInPanel = ui.poi && !(narrowScreen && ui.mobileMapOpen);
 
   const previewHtml = ui.previewPin ? `
     <div class="map-preview-bar">
@@ -1185,7 +1189,7 @@ function renderMapPanel(ctx) {
       <button class="btn btn-sm" data-action="preview-cancel">취소</button>
     </div>` : '';
 
-  const searchHint = 'Google 장소 검색 (Places API New · 버튼/Enter로만 조회 · 결과를 누르면 지도에 미리보기 핀과 정보창이 열립니다 · 상세 정보는 「상세 보기」를 눌렀을 때만 요청) · 개인 주소·예약정보는 검색어에 넣지 마세요.';
+  const searchHint = 'Google 장소 검색 (Places API New · 버튼/Enter로만 조회 · 결과를 누르면 지도에 미리보기 핀과 정보창이 열립니다 · 상세 정보는 「상세 보기」를 눌렀을 때만 요청) · 지도의 장소 아이콘(POI)을 누르면 상세 시트(개요·리뷰·사진)가 열립니다 · 개인 주소·예약정보는 검색어에 넣지 마세요.';
   const attribution = googleOn
     ? '지도 © Google · 온라인 전용 · 점선 = 직선 연결, 실선 = 경로 조회 결과 · 핀을 누르면 장소 정보창이 열립니다'
     : googleLoading
@@ -1210,7 +1214,7 @@ function renderMapPanel(ctx) {
             ${renderSearchClearButtonHtml()}
           </div>
           <div class="hint" style="padding:4px 10px 6px;">${esc(searchHint)}</div>
-          ${resultsHtml}
+          ${poiInPanel ? renderPoiDetailSheetHtml({ mobile: false }) : resultsHtml}
           ${previewHtml}
           ${ui.mapEngine.status === 'error' && ui.mapEngine.error ? `<div class="map-tile-warning">⚠ ${esc(ui.mapEngine.error)} <button class="btn btn-sm" data-action="gmap-reconnect">🔄 Google 지도 다시 연결</button></div>` : ''}
           ${googleLoading ? `<div class="map-tile-warning">${esc(MAP_LOADING_TEXT)}</div>` : ''}
@@ -1389,6 +1393,15 @@ function afterRenderPlan() {
       ui.previewPin = { ...ui.previewPin, lat: p.lat, lng: p.lng };
       render();
     },
+    // v1.7.0: 지도 위 기본 장소(POI) 아이콘 클릭 → 장소 상세 시트(개요·리뷰·사진). 핀 찍기 모드에서는 gmaps 가 이 호출을 건너뛴다.
+    onPoiClick: (p) => {
+      if (!p || !p.placeId) return;
+      openPoiSheet({ placeId: p.placeId, lat: p.lat, lng: p.lng });
+    },
+    onPoiPinClick: (prev) => {
+      if (!prev || !prev.placeId || ui.poi) return;
+      openPoiSheet({ placeId: prev.placeId, lat: prev.lat, lng: prev.lng });
+    },
   };
 
   if (!GMapApi.isGoogleMapMountedOn(canvas)) {
@@ -1420,10 +1433,16 @@ function afterRenderPlan() {
   const fitKey = `google|${overlayOpen ? 'mm' : 'main'}|${ui.dayId}|${scope}|${ctx.variant.id}|${ui.mapVersion}`;
   // v1.5.1: 검색 결과를 선택하면 미리보기 핀 + panTo/줌 + InfoWindow (일정 번호 핀·임시 핀과 분리)
   const searchInfo = buildSearchPreviewInfo();
+  // v1.7.0: POI 상세 시트가 열려 있으면 장미색 미리보기 핀을 그 좌표에 유지한다 (panTo 없음)
+  const poiInfo = (ui.poi && Number.isFinite(Number(ui.poi.lat)) && Number.isFinite(Number(ui.poi.lng)))
+    ? { placeId: ui.poi.placeId, lat: Number(ui.poi.lat), lng: Number(ui.poi.lng), title: (poiOverviewData(ui.poi) || {}).name || ui.poi.name || '선택한 장소' }
+    : null;
   const tempPreview = (ui.previewPin && ui.previewPin.kind !== 'search') ? ui.previewPin : null;
-  const needFit = !searchInfo && (fitKey !== lastMapFitKey || !!tempPreview);
-  GMapApi.renderGoogleMapItems({ markers: data.markers, lines: data.lines, previewPin: tempPreview, searchPin: searchInfo, fit: needFit, fitKey });
-  if (!searchInfo) lastMapFitKey = fitKey;
+  const needFit = !searchInfo && !poiInfo && (fitKey !== lastMapFitKey || !!tempPreview);
+  // 명시적 좌표 찍기 모드(📍 핀 찍기)에서는 POI 클릭 대신 기존 지도 클릭 좌표 찍기로 동작
+  GMapApi.setGoogleMapPoiClickEnabled(!ui.pinMode);
+  GMapApi.renderGoogleMapItems({ markers: data.markers, lines: data.lines, previewPin: tempPreview, searchPin: searchInfo, poiPin: poiInfo, fit: needFit, fitKey });
+  if (!searchInfo && !poiInfo) lastMapFitKey = fitKey;
 }
 
 // ---------- v1.5.1: 검색 결과 선택 · 상세 · 일정 추가 · 지우기 ----------
@@ -1495,32 +1514,39 @@ async function toggleSearchDetail(index) {
   ui.search = { ...ui.search, detail: { placeId: r.placeId, loading: false, error: '', data: res.details, cached: !!res.cached } };
 }
 
+/** v1.7.0: 검색 결과·지도 POI 공용 — 현재 일차 끝에 장소 추가(Undo 1단계) */
+async function addPlaceToDay(place, d) {
+  const day = store.getDay(ui.dayId) || store.getDays()[0];
+  if (!day) { toast('일차가 없습니다.', 'warn'); return null; }
+  const variantId = variantFor(day);
+  const cat = typeof GMapApi.inferCategoryFromPlace === 'function' ? GMapApi.inferCategoryFromPlace(place) : 'spot';
+  const created = await store.createStop({
+    dayId: day.id, variantId, title: place.name, cat,
+    lat: place.lat, lng: place.lng, address: place.displayName || '',
+    googlePlaceId: place.placeId || '', googleMapsURI: (d && d.googleMapsURI) || place.googleMapsURI || '',
+    phone: (d && d.phone) || '', openingHours: (d && d.openingHoursText) || '', websiteUri: (d && d.websiteUri) || '',
+    googleRating: place.rating != null ? place.rating : null, googleRatingCount: place.userRatingCount != null ? place.userRatingCount : null,
+    googlePhotoName: (d && d.photoName) || '',
+  }, { label: '지도에서 장소 추가' });
+  ui.mapVersion += 1;
+  if (typeof GMapApi.closeGoogleInfoWindow === 'function') GMapApi.closeGoogleInfoWindow();
+  const catLabel = CATS[cat] ? CATS[cat].label : '기타';
+  toast(`일정에 추가했어요: ${created.title} · Day ${day.dayNum} 끝 (${catLabel} · ↶ 되돌리기 가능)`, 'ok', 3200);
+  return created;
+}
+
 /** 「＋ 이 날 일정에 추가」 — 현재 선택된 일차 끝에 즉시 추가(Undo 1단계) + 미리보기 핀·검색 선택 해제 */
 async function addSearchResultToDay(index) {
   const i = Number.isFinite(Number(index)) && index !== undefined && index !== null ? Number(index) : ui.search.selectedIndex;
   const r = (ui.search.results || [])[i];
   if (!r) return false;
-  const day = store.getDay(ui.dayId) || store.getDays()[0];
-  if (!day) { toast('일차가 없습니다.', 'warn'); return false; }
-  const variantId = variantFor(day);
   const d = (ui.search.detail && ui.search.detail.placeId === r.placeId && ui.search.detail.data) ? ui.search.detail.data : (r.details || null);
-  const cat = typeof GMapApi.inferCategoryFromPlace === 'function' ? GMapApi.inferCategoryFromPlace(r) : 'spot';
-  const created = await store.createStop({
-    dayId: day.id, variantId, title: r.name, cat,
-    lat: r.lat, lng: r.lng, address: r.displayName || '',
-    googlePlaceId: r.placeId || '', googleMapsURI: (d && d.googleMapsURI) || r.googleMapsURI || '',
-    phone: (d && d.phone) || '', openingHours: (d && d.openingHoursText) || '', websiteUri: (d && d.websiteUri) || '',
-    googleRating: r.rating != null ? r.rating : null, googleRatingCount: r.userRatingCount != null ? r.userRatingCount : null,
-    googlePhotoName: (d && d.photoName) || '',
-  }, { label: '지도에서 장소 추가' });
+  const created = await addPlaceToDay(r, d);
+  if (!created) return false;
   // 미리보기 핀·검색 선택 해제 (목록은 남겨 두어 다른 결과도 이어서 추가할 수 있게)
   if (ui.previewPin && ui.previewPin.kind === 'search') ui.previewPin = null;
   ui.search = { ...ui.search, selectedIndex: null, detail: null };
   ui.mmDetail = null;
-  ui.mapVersion += 1;
-  if (typeof GMapApi.closeGoogleInfoWindow === 'function') GMapApi.closeGoogleInfoWindow();
-  const catLabel = CATS[cat] ? CATS[cat].label : '기타';
-  toast(`일정에 추가했어요: ${created.title} · Day ${day.dayNum} 끝 (${catLabel} · ↶ 되돌리기 가능)`, 'ok', 3200);
   return true;
 }
 
@@ -1529,7 +1555,288 @@ function clearSearchAll() {
   ui.search = { query: '', results: [], error: '', loading: false, open: false, cached: false, provider: 'google', note: '', selectedIndex: null, detail: null, sheetCollapsed: false };
   if (ui.previewPin && ui.previewPin.kind === 'search') ui.previewPin = null;
   ui.mmDetail = null;
+  ui.poi = null;
   if (typeof GMapApi.closeGoogleInfoWindow === 'function') GMapApi.closeGoogleInfoWindow();
+}
+
+// ---------- v1.7.0: 지도 POI 상세 시트 (구글 지도 스타일 · 개요/리뷰/사진 지연 로딩 + 라이트박스) ----------
+// 비용 절감: 개요(Enterprise)는 시트를 열 때 1회, 리뷰(Enterprise+Atmosphere)는 「리뷰」 탭을 누를 때만 1회,
+// 사진 이미지는 「사진」 탭을 누를 때만 불러온다. 모든 결과는 placeId 별 메모리 캐시(gmaps.js)를 재사용한다.
+
+const POI_TABS = [['overview', '개요'], ['reviews', '리뷰'], ['photos', '사진']];
+
+function poiOverviewData(poi) {
+  return (poi && poi.overview && poi.overview.data) || null;
+}
+
+function poiPhotoList(poi) {
+  const d = poiOverviewData(poi);
+  return GMapApi.buildPoiPhotoList(d && d.photos);
+}
+
+function poiAttributionHtml(attributions) {
+  const list = Array.isArray(attributions) ? attributions : [];
+  const parts = list.map((a) => {
+    const name = esc(a.displayName || 'Google 사용자');
+    const uri = safeHttpUrl(a.uri);
+    return uri ? `<a href="${esc(uri)}" target="_blank" rel="noopener">${name}</a>` : name;
+  }).filter(Boolean);
+  if (!parts.length) return '<span class="poi-credit-none">© Google</span>';
+  return `사진: ${parts.join(', ')}`;
+}
+
+function renderPoiOverviewTabHtml(poi) {
+  const ov = poi.overview || {};
+  if (ov.loading && !ov.data) return '<div class="poi-loading hint">장소 정보를 불러오는 중…</div>';
+  if (ov.error && !ov.data) {
+    return `<div class="notice notice-warn">${esc(ov.error)} <button class="btn btn-sm" data-action="poi-retry">다시 시도</button></div>`;
+  }
+  const d = ov.data;
+  if (!d) return '';
+  const tel = telHref(d.phone);
+  const web = safeHttpUrl(d.websiteUri);
+  const week = Array.isArray(d.weekdayDescriptions) ? d.weekdayDescriptions : [];
+  const openBadge = d.openNow == null ? '' : `<span class="poi-open${d.openNow ? ' is-open' : ' is-closed'}">${d.openNow ? '● 지금 영업 중' : '● 지금 영업 종료'}</span>`;
+  const rows = [];
+  if (week.length || d.openNow != null) {
+    rows.push(`<div class="poi-row"><span class="poi-label">영업시간</span><div class="poi-val">
+      ${openBadge}
+      ${d.todayHours ? `<div class="poi-today">${esc(d.todayHours)} <span class="hint">(오늘)</span></div>` : ''}
+      ${week.length ? `<details class="poi-hours-details"><summary>요일별 영업시간 보기 (${week.length}일)</summary><div class="poi-week">${week.map(esc).join('<br>')}</div></details>` : ''}
+    </div></div>`);
+  }
+  if (d.formattedAddress) {
+    rows.push(`<div class="poi-row"><span class="poi-label">주소</span><div class="poi-val"><div class="wrap-any">${esc(d.formattedAddress)}</div><button class="btn btn-sm mt-4" data-action="poi-copy-address" data-text="${esc(d.formattedAddress)}">📋 주소 복사</button></div></div>`);
+  }
+  if (d.phone) {
+    rows.push(`<div class="poi-row"><span class="poi-label">전화번호</span><div class="poi-val">${tel ? `<a href="${esc(tel)}">${esc(d.phone)}</a>` : esc(d.phone)}</div></div>`);
+  }
+  if (web) {
+    rows.push(`<div class="poi-row"><span class="poi-label">웹사이트</span><div class="poi-val"><a href="${esc(web)}" target="_blank" rel="noopener" class="wrap-any">${esc(d.websiteUri)}</a></div></div>`);
+  }
+  if (d.priceLevelLabel || d.priceRangeLabel) {
+    rows.push(`<div class="poi-row"><span class="poi-label">가격대</span><div class="poi-val">${esc([d.priceLevelLabel, d.priceRangeLabel].filter(Boolean).join(' · '))}</div></div>`);
+  }
+  if (!rows.length) return '<div class="hint">제공된 상세 정보가 없어요. 사진·리뷰 탭이나 Google 지도에서 확인해 보세요.</div>';
+  return `
+    ${ov.error ? `<div class="notice notice-warn mb-8">${esc(ov.error)} <button class="btn btn-sm" data-action="poi-retry">다시 시도</button></div>` : ''}
+    <div class="poi-rows">${rows.join('')}</div>
+    <div class="hint mt-8">Google Places에서 불러온 정보예요 — 영업시간·가격은 방문 전 한 번 더 확인하세요.</div>`;
+}
+
+function renderPoiReviewsTabHtml(poi) {
+  const rv = poi.reviews || {};
+  if (rv.loading) return '<div class="poi-loading hint">리뷰를 불러오는 중… (Google 리뷰)</div>';
+  if (rv.error) return `<div class="notice notice-warn">${esc(rv.error)} <button class="btn btn-sm" data-action="poi-reviews-retry">다시 시도</button></div>`;
+  const data = rv.data;
+  if (!data) return '<div class="hint">리뷰 탭을 눌러 불러오세요.</div>';
+  const d = poiOverviewData(poi);
+  const googleUri = (d && d.googleMapsURI) || poi.googleMapsURI || '';
+  const mapUrl = GMapApi.buildGoogleMapsPlaceUrl({ placeId: poi.placeId, googleMapsURI: googleUri, lat: poi.lat, lng: poi.lng, name: (d && d.name) || poi.name || '' });
+  const list = Array.isArray(data.reviews) ? data.reviews.slice(0, GMapApi.POI_MAX_REVIEWS) : [];
+  return `
+    ${data.summary ? `<div class="poi-summary"><div class="poi-summary-title">✨ AI 리뷰 요약</div><div class="poi-summary-text">${esc(data.summary)}</div>${data.disclosure ? `<div class="hint mt-4">${esc(data.disclosure)}</div>` : ''}</div>` : ''}
+    ${list.length ? list.map((r) => `
+      <div class="poi-review">
+        <div class="poi-review-head">
+          <span class="poi-stars" aria-label="별점 ${r.rating}/5">${'★'.repeat(r.rating)}${'☆'.repeat(Math.max(0, 5 - r.rating))}</span>
+          <span class="poi-review-author">${r.authorUri ? `<a href="${esc(r.authorUri)}" target="_blank" rel="noopener">${esc(r.authorName)}</a>` : esc(r.authorName)}</span>
+          ${r.relativeTime ? `<span class="poi-review-time">${esc(r.relativeTime)}</span>` : ''}
+        </div>
+        ${r.text ? `<div class="poi-review-text">${esc(r.text)}</div>` : ''}
+      </div>`).join('') : '<div class="hint">아직 표시할 리뷰가 없어요.</div>'}
+    <div class="hint poi-reviews-note">Google API 정책상 상위 최대 5개만 표시됩니다.</div>
+    <a class="btn btn-sm mt-4" href="${esc(mapUrl)}" target="_blank" rel="noopener">Google 지도에서 전체 리뷰 보기</a>`;
+}
+
+function renderPoiPhotosTabHtml(poi) {
+  const ov = poi.overview || {};
+  if (ov.loading && !ov.data) return '<div class="poi-loading hint">사진 목록을 불러오는 중…</div>';
+  if (ov.error && !ov.data) return `<div class="notice notice-warn">${esc(ov.error)} <button class="btn btn-sm" data-action="poi-retry">다시 시도</button></div>`;
+  const photos = poiPhotoList(poi);
+  const name = (ov.data && ov.data.name) || poi.name || '장소';
+  if (!photos.length) return '<div class="hint">이 장소는 표시할 사진이 없어요.</div>';
+  return `
+    <div class="hint">사진 ${photos.length}장 (최대 ${GMapApi.POI_MAX_PHOTOS}장) · 사진을 누르면 크게 볼 수 있어요.</div>
+    <div class="poi-photo-grid">
+      ${photos.map((ph, i) => `
+        <figure class="poi-photo">
+          <button class="poi-photo-btn" data-action="poi-photo-open" data-index="${i}" aria-label="${esc(name)} 사진 ${i + 1} 크게 보기">
+            <img class="poi-photo-img" src="${esc(ph.url)}" alt="${esc(name)} 사진 ${i + 1}" loading="lazy">
+          </button>
+          <figcaption class="poi-photo-credit">${poiAttributionHtml(ph.authorAttributions)}</figcaption>
+        </figure>`).join('')}
+    </div>`;
+}
+
+function renderPoiLightboxHtml(poi, photos, name) {
+  const n = photos.length;
+  if (!n) return '';
+  const i = Math.max(0, Math.min(n - 1, Number(poi.lightbox) || 0));
+  const ph = photos[i];
+  return `
+    <div class="poi-lightbox" data-action="poi-lightbox-close" role="dialog" aria-modal="true" aria-label="${esc(name)} 사진 크게 보기">
+      <button class="poi-lb-btn poi-lb-close" data-action="poi-lightbox-close" aria-label="사진 닫기" title="닫기 (ESC)">✕</button>
+      <button class="poi-lb-btn poi-lb-prev" data-action="poi-lightbox-prev" aria-label="이전 사진" title="이전 사진 (←)">‹</button>
+      <div class="poi-lb-stage" data-action="noop">
+        <img class="poi-lb-img" src="${esc(ph.url)}" alt="${esc(name)} 사진 ${i + 1}" data-photo-index="${i}">
+        <div class="poi-lb-meta">
+          <span class="poi-lb-count">${i + 1} / ${n}</span>
+          <span class="poi-lb-credit">${poiAttributionHtml(ph.authorAttributions)}</span>
+        </div>
+      </div>
+      <button class="poi-lb-btn poi-lb-next" data-action="poi-lightbox-next" aria-label="다음 사진" title="다음 사진 (→)">›</button>
+    </div>`;
+}
+
+/** 구글 지도 스타일 장소 상세 시트 — PC: 지도 왼쪽 패널 / 모바일: 전체 화면 지도 오버레이 하단 시트 */
+function renderPoiDetailSheetHtml({ mobile = false } = {}) {
+  const poi = ui.poi;
+  if (!poi) return '';
+  const d = poiOverviewData(poi);
+  const name = (d && d.name) || poi.name || '장소';
+  const typeLabel = (d && d.primaryType) || poi.primaryType || '';
+  const rating = d && d.rating != null ? d.rating : poi.rating;
+  const count = d && d.userRatingCount != null ? d.userRatingCount : poi.userRatingCount;
+  const addr = (d && d.formattedAddress) || poi.address || '';
+  const priceLevelLabel = (d && d.priceLevelLabel) || '';
+  const priceRangeLabel = (d && d.priceRangeLabel) || '';
+  const googleUri = (d && d.googleMapsURI) || poi.googleMapsURI || '';
+  const mapUrl = GMapApi.buildGoogleMapsPlaceUrl({ placeId: poi.placeId, googleMapsURI: googleUri, lat: poi.lat, lng: poi.lng, name });
+  const photos = poiPhotoList(poi);
+  const tab = ['overview', 'reviews', 'photos'].includes(poi.tab) ? poi.tab : 'overview';
+  const tabLabel = { overview: '개요', reviews: '리뷰', photos: photos.length ? `사진 ${photos.length}` : '사진' };
+  const ratingText = ratingLine({ rating, userRatingCount: count });
+
+  let body = '';
+  if (tab === 'overview') body = renderPoiOverviewTabHtml(poi);
+  else if (tab === 'reviews') body = renderPoiReviewsTabHtml(poi);
+  else body = renderPoiPhotosTabHtml(poi);
+
+  const lightbox = poi.lightbox != null ? renderPoiLightboxHtml(poi, photos, name) : '';
+
+  return `
+    <section class="poi-sheet${mobile ? ' poi-sheet-mobile' : ''}" id="poi-detail-sheet" aria-label="장소 상세 시트">
+      <div class="poi-head">
+        <div class="poi-head-main">
+          <div class="poi-name">${esc(name)}</div>
+          <div class="poi-meta">
+            ${typeLabel ? `<span class="pill pill-blue poi-type">${esc(typeLabel)}</span>` : ''}
+            ${ratingText ? `<span class="poi-rating">${esc(ratingText)}</span>` : ''}
+            ${priceLevelLabel ? `<span class="poi-price-level" title="Google 가격대 등급">${esc(priceLevelLabel)}</span>` : ''}
+            ${priceRangeLabel ? `<span class="poi-price-range" title="Google 가격 범위">${esc(priceRangeLabel)}</span>` : ''}
+          </div>
+          ${addr ? `<div class="poi-addr">📍 ${esc(addr)}</div>` : ''}
+        </div>
+        <button class="icon-btn poi-close" data-action="poi-close" aria-label="장소 상세 닫기" title="닫기">✕</button>
+      </div>
+      <div class="poi-actions">
+        <button class="btn btn-sm btn-primary" data-action="poi-add">＋ 이 날 일정에 추가</button>
+        <a class="btn btn-sm poi-gmaps-link" href="${esc(mapUrl)}" target="_blank" rel="noopener" title="숙소 등 실시간 객실 요금은 Places API가 제공하지 않아요 — Google 지도에서 요금·상세를 확인하세요">Google 지도에서 요금·상세 보기</a>
+        <a class="btn btn-sm poi-klook-link" href="${esc(MapApi.klookSearchUrl(name))}" target="_blank" rel="noopener">클룩에서 찾기</a>
+      </div>
+      <div class="hint poi-price-note">실시간 객실·티켓 요금은 Places API에서 제공하지 않아요 — 요금은 Google 지도에서 확인하세요.</div>
+      <div class="poi-tabs" role="tablist">
+        ${POI_TABS.map(([k]) => `<button class="sheet-tab${tab === k ? ' is-active' : ''}" role="tab" aria-selected="${tab === k}" data-action="poi-tab" data-tab="${k}">${esc(tabLabel[k])}</button>`).join('')}
+      </div>
+      <div class="poi-body" role="tabpanel">${body}</div>
+      ${lightbox}
+    </section>`;
+}
+
+/** POI 상세 시트 열기 — 개요(Enterprise) 1회 요청 · 리뷰·사진은 해당 탭을 누를 때만 */
+async function openPoiSheet(input = {}) {
+  const placeId = String(input.placeId || '').trim();
+  if (!placeId) { toast('장소 ID가 없어 상세 정보를 열 수 없어요.', 'warn'); return; }
+  const lat = input.lat != null && Number.isFinite(Number(input.lat)) ? Number(input.lat) : null;
+  const lng = input.lng != null && Number.isFinite(Number(input.lng)) ? Number(input.lng) : null;
+  ui.poi = {
+    placeId, lat, lng,
+    name: input.name || '',
+    rating: input.rating != null ? input.rating : null,
+    userRatingCount: input.userRatingCount != null ? input.userRatingCount : null,
+    primaryType: input.primaryType || '',
+    address: input.address || '',
+    googleMapsURI: input.googleMapsURI || '',
+    tab: 'overview',
+    lightbox: null,
+    overview: { loading: true, error: '', data: null },
+    reviews: { loading: false, error: '', data: null },
+  };
+  if (ui.pinMode) ui.pinMode = false;
+  if (ui.mapCollapsed) ui.mapCollapsed = false;
+  if (typeof GMapApi.closeGoogleInfoWindow === 'function') GMapApi.closeGoogleInfoWindow();
+  render();
+  await loadPoiOverview(placeId);
+}
+
+async function loadPoiOverview(placeId) {
+  const id = String(placeId || (ui.poi && ui.poi.placeId) || '').trim();
+  if (!id) return;
+  if (ui.poi && ui.poi.placeId === id) {
+    ui.poi.overview = { loading: !(ui.poi.overview && ui.poi.overview.data), error: '', data: (ui.poi.overview && ui.poi.overview.data) || null };
+    render();
+  }
+  const res = await GMapApi.fetchPlaceOverview(id);
+  if (!ui.poi || ui.poi.placeId !== id) return;
+  if (!res.ok) {
+    ui.poi.overview = { loading: false, error: res.error || '장소 정보를 불러오지 못했어요.', data: null };
+  } else {
+    const d = res.details || {};
+    ui.poi.overview = { loading: false, error: '', data: d, cached: !!res.cached };
+    if (ui.poi.lat == null && Number.isFinite(d.lat)) ui.poi.lat = d.lat;
+    if (ui.poi.lng == null && Number.isFinite(d.lng)) ui.poi.lng = d.lng;
+    if (!ui.poi.name && d.name) ui.poi.name = d.name;
+  }
+  render();
+}
+
+/** 「리뷰」 탭 — 처음 누를 때만 Enterprise+Atmosphere 요청(placeId 별 메모리 캐시 재사용) */
+async function loadPoiReviews() {
+  const poi = ui.poi;
+  if (!poi || !poi.placeId) return;
+  if (poi.reviews && poi.reviews.data) return;
+  if (poi.reviews && poi.reviews.loading) return;
+  const id = poi.placeId;
+  ui.poi.reviews = { loading: true, error: '', data: null };
+  render();
+  const res = await GMapApi.fetchPlaceReviews(id);
+  if (!ui.poi || ui.poi.placeId !== id) return;
+  if (!res.ok) ui.poi.reviews = { loading: false, error: res.error || '리뷰를 불러오지 못했어요.', data: null };
+  else ui.poi.reviews = { loading: false, error: '', data: res.data, cached: !!res.cached };
+  render();
+}
+
+/** POI 시트 「＋ 이 날 일정에 추가」 — 기존 장소 추가·Undo 1단계 흐름 재사용 */
+async function addPoiToDay() {
+  const poi = ui.poi;
+  if (!poi) return false;
+  const d = poiOverviewData(poi);
+  const place = {
+    name: (d && d.name) || poi.name || '',
+    lat: d && Number.isFinite(d.lat) ? d.lat : poi.lat,
+    lng: d && Number.isFinite(d.lng) ? d.lng : poi.lng,
+    displayName: (d && d.formattedAddress) || poi.address || '',
+    primaryType: (d && d.primaryType) || poi.primaryType || '',
+    rating: d && d.rating != null ? d.rating : poi.rating,
+    userRatingCount: d && d.userRatingCount != null ? d.userRatingCount : poi.userRatingCount,
+    googleMapsURI: (d && d.googleMapsURI) || poi.googleMapsURI || '',
+    placeId: poi.placeId || (d && d.placeId) || '',
+  };
+  if (!place.name || place.lat == null || place.lng == null) { toast('장소 이름·좌표가 있어야 일정에 추가할 수 있어요.', 'warn'); return false; }
+  const created = await addPlaceToDay(place, d);
+  if (!created) return false;
+  ui.poi = null; // 시트 닫기 + 미리보기 핀 제거
+  return true;
+}
+
+function stepPoiLightbox(delta) {
+  if (!ui.poi || ui.poi.lightbox == null) return;
+  const photos = poiPhotoList(ui.poi);
+  if (!photos.length) { ui.poi = { ...ui.poi, lightbox: null }; return; }
+  const cur = Math.max(0, Math.min(photos.length - 1, Number(ui.poi.lightbox) || 0));
+  const next = ((cur + delta) % photos.length + photos.length) % photos.length;
+  ui.poi = { ...ui.poi, lightbox: next };
 }
 
 // ---------- 후보·투표 ----------
@@ -2763,7 +3070,7 @@ const actions = {
     const v = el.dataset.view;
     if (!VIEWS.some((x) => x.id === v)) return;
     ui.view = v;
-    if (v !== 'plan') { ui.editMode = false; ui.pinMode = false; }
+    if (v !== 'plan') { ui.editMode = false; ui.pinMode = false; ui.poi = null; }
     ui.sheet = null;
     ui.modal = null;
     saveUI();
@@ -2981,6 +3288,7 @@ const actions = {
     ui.selectedStopId = null;
     clearSearchSelection();
     ui.previewPin = null;
+    ui.poi = null;
     ui.mapVersion += 1;
     saveUI();
   },
@@ -2993,6 +3301,7 @@ const actions = {
     ui.modal = null;
     clearSearchSelection();
     ui.previewPin = null;
+    ui.poi = null;
     ui.mapVersion += 1;
     saveUI();
   },
@@ -3385,11 +3694,13 @@ const actions = {
     ui.mobileMapOpen = true;
     ui.mobileMapStopId = null;
     ui.mmDetail = null;
+    ui.poi = null;
     ui.selectedStopId = null;
   },
   'mobile-map-close': () => {
     ui.mobileMapOpen = false;
     ui.mmDetail = null;
+    ui.poi = null;
   },
   'mm-focus': (el) => {
     const id = el.dataset.id;
@@ -3417,12 +3728,13 @@ const actions = {
     if (!hasGoogleMapActive()) { toast('핀 찍기는 Google 지도가 연결됐을 때만 됩니다. 「🔄 Google 지도 다시 연결」을 눌러 다시 시도하세요.', 'warn'); return; }
     if (isDiagramOn()) { toast('핀 찍기는 Google 지도 모드에서만 됩니다. 순서도를 끄고 지도로 전환하세요.', 'warn'); return; }
     ui.pinMode = !ui.pinMode;
-    if (ui.pinMode) toast('지도를 눌러 임시 핀을 찍으세요. (확인 후 "이 위치 추가")');
+    if (ui.pinMode) { ui.poi = null; toast('지도를 눌러 임시 핀을 찍으세요. (확인 후 "이 위치 추가")'); }
   },
   'map-search': async () => {
     const q = String(val('.mm-search-input') || val('#map-search-input') || ui.search.query || '').trim();
     if (q.length < 2) { toast('검색어를 2자 이상 입력하세요.', 'warn'); return; }
     ui.mmDetail = null;
+    ui.poi = null;
     if (ui.previewPin && ui.previewPin.kind === 'search') ui.previewPin = null;
     if (typeof GMapApi.closeGoogleInfoWindow === 'function') GMapApi.closeGoogleInfoWindow();
     ui.search = {
@@ -3447,6 +3759,48 @@ const actions = {
     const i = (el.dataset.index != null && el.dataset.index !== '') ? Number(el.dataset.index) : ui.search.selectedIndex;
     await toggleSearchDetail(i);
   },
+  // ---------- v1.7.0: 지도 POI 상세 시트 (개요 / 리뷰 / 사진 지연 로딩 + 라이트박스) ----------
+  'search-iw-poi': async (el) => {
+    const i = (el.dataset.index != null && el.dataset.index !== '') ? Number(el.dataset.index) : ui.search.selectedIndex;
+    const r = (ui.search.results || [])[i];
+    if (!r || !r.placeId) { toast('이 결과는 상세 시트를 열 수 없어요.', 'warn'); return; }
+    // 검색 미리보기 핀은 치우고 POI 상세 시트의 장미색 핀만 남긴다 (검색 목록은 닫아도 그대로 돌아옴)
+    clearSearchSelection();
+    if (ui.previewPin && ui.previewPin.kind === 'search') ui.previewPin = null;
+    ui.mmDetail = null;
+    await openPoiSheet({
+      placeId: r.placeId, lat: r.lat, lng: r.lng, name: r.name, rating: r.rating, userRatingCount: r.userRatingCount,
+      primaryType: r.primaryType, address: r.displayName, googleMapsURI: r.googleMapsURI,
+    });
+  },
+  'poi-close': () => { ui.poi = null; },
+  'poi-tab': async (el) => {
+    if (!ui.poi) return;
+    const tab = ['overview', 'reviews', 'photos'].includes(el.dataset.tab) ? el.dataset.tab : 'overview';
+    ui.poi = { ...ui.poi, tab, lightbox: null };
+    if (tab === 'reviews') await loadPoiReviews();
+  },
+  'poi-add': async () => { await addPoiToDay(); },
+  'poi-copy-address': async (el) => {
+    const text = String(el.dataset.text || '').trim();
+    if (!text) { toast('복사할 주소가 없어요.', 'warn'); return; }
+    const ok = await copyText(text);
+    toast(ok ? '주소를 복사했어요.' : '복사에 실패했어요 — 길게 눌러 직접 복사해 주세요.', ok ? 'ok' : 'warn');
+  },
+  'poi-retry': async () => { if (ui.poi) await loadPoiOverview(ui.poi.placeId); },
+  'poi-reviews-retry': async () => {
+    if (!ui.poi) return;
+    ui.poi.reviews = { loading: false, error: '', data: null };
+    await loadPoiReviews();
+  },
+  'poi-photo-open': (el) => {
+    const i = Number(el.dataset.index);
+    if (!ui.poi || !Number.isFinite(i)) return;
+    ui.poi = { ...ui.poi, lightbox: i };
+  },
+  'poi-lightbox-close': () => { if (ui.poi) ui.poi = { ...ui.poi, lightbox: null }; },
+  'poi-lightbox-prev': () => { stepPoiLightbox(-1); },
+  'poi-lightbox-next': () => { stepPoiLightbox(1); },
   'map-search-clear': () => {
     clearSearchAll();
     toast('검색 결과와 미리보기 핀을 지웠어요.');
@@ -4164,9 +4518,18 @@ function onGlobalKeydown(e) {
       else toast(res.reason || '되돌릴 변경이 없습니다.', 'warn');
     });
   }
+  if (ui.poi && ui.poi.lightbox != null && (e.key === 'ArrowLeft' || e.key === 'ArrowRight')) {
+    e.preventDefault();
+    stepPoiLightbox(e.key === 'ArrowRight' ? 1 : -1);
+    render();
+    return;
+  }
   if (e.key === 'Escape') {
-    if (ui.modal) { ui.modal = null; render(); }
+    // 사진 라이트박스 → 모달 → 시트 → POI 상세 시트 순으로 닫는다
+    if (ui.poi && ui.poi.lightbox != null) { ui.poi = { ...ui.poi, lightbox: null }; render(); }
+    else if (ui.modal) { ui.modal = null; render(); }
     else if (ui.sheet) { ui.sheet = null; render(); }
+    else if (ui.poi) { ui.poi = null; render(); }
   }
 }
 
@@ -4211,6 +4574,7 @@ function lockDevice() {
   ui.suppressRender = false;
   ui.mobileMapOpen = false;
   ui.mmDetail = null;
+  ui.poi = null;
   clearAppDom();
   setAppVisible(false);
   if (gate) gate.show();
