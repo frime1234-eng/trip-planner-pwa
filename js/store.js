@@ -27,6 +27,47 @@ export function genId(prefix = 'id') {
   return `${prefix}_${t}${idCounter.toString(36)}${r}`;
 }
 
+/**
+ * 여행(tripId) 규칙 — `trp_YYYYMMDD_지역slug`
+ *   · YYYYMMDD = 여행 시작일(startDate), 없으면 오늘(KST)
+ *   · 지역slug = 영문 소문자·숫자 (예: trp_20270120_bali). 제목에 영문 지역어가 없으면 원본 tripId의 지역 토막을 재사용한다.
+ *   · 같은 여행을 다시 보내는 JSON은 tripId를 유지하고 revision만 +1 한다.
+ *   · 같은 tripId를 다시 가져올 때는 「기존 여행 업데이트」 또는 「새 여행으로 복제(새 tripId 발급)」를 고른다.
+ */
+export function kstTodayYmd(now = new Date()) {
+  const k = new Date(now.getTime() + 9 * 3600 * 1000);
+  return k.toISOString().slice(0, 10).replace(/-/g, '');
+}
+
+export function slugifyTripRegion(text = '') {
+  const ascii = String(text || '').normalize('NFKD').toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+  if (!ascii) return '';
+  return ascii.split('-')[0].slice(0, 20);
+}
+
+export function regionSlugFromTripId(tripId = '') {
+  const parts = String(tripId || '').toLowerCase().split(/[_\-\s]+/).filter(Boolean)
+    .filter((p) => !['trip', 'trp', 'draft', 'copy'].includes(p) && !/^\d+$/.test(p));
+  return parts.length ? parts[0].slice(0, 20) : '';
+}
+
+export function makeTripId({ startDate = '', title = '', sourceTripId = '', taken = [] } = {}) {
+  const ymd = isValidDateStr(startDate) ? String(startDate).replace(/-/g, '') : kstTodayYmd();
+  const src = String(sourceTripId || '').trim();
+  const m = src.match(/^trp_\d{8}_([a-z0-9][a-z0-9-]*)$/i);
+  let slug = '';
+  if (m) slug = m[1].replace(/-\d+$/, '').slice(0, 20);
+  if (!slug) slug = regionSlugFromTripId(src);
+  if (!slug) slug = slugifyTripRegion(title);
+  if (!slug) slug = 'trip';
+  const takenSet = new Set((taken || []).map(String));
+  let id = `trp_${ymd}_${slug}`;
+  let n = 2;
+  while (takenSet.has(id)) { id = `trp_${ymd}_${slug}-${n}`; n += 1; }
+  return id;
+}
+
 export function defaultStopFields() {
   return {
     type: 'stop',
@@ -265,6 +306,10 @@ export function validateImportDoc(rawDoc) {
   const summary = {
     tripId: doc.tripId || '',
     title: (trip && trip.title) || '',
+    revision: Number(doc.revision) || 0,
+    updatedAt: doc.updatedAt || '',
+    startDate: (trip && trip.startDate) || '',
+    endDate: (trip && trip.endDate) || '',
     days: days.length,
     stops: stops.filter((s) => s.type !== 'note').length,
     notes: stops.filter((s) => s.type === 'note').length,
@@ -1762,9 +1807,87 @@ export class TripStore {
 
   // ----- 가져오기 -----
 
-  async importDoc(rawDoc, { label = 'JSON 가져오기' } = {}) {
+  /** 로컬 여행 목록에서 같은 tripId를 찾는다 (없으면 null) */
+  findTripById(tripId) {
+    const id = String(tripId || '');
+    if (!id) return null;
+    return (this.trips || []).find((e) => e.id === id) || null;
+  }
+
+  /**
+   * 가져오기 전 진단 — 같은 tripId가 이 기기에 있는지 + revision 비교 재료 + 복제용 새 tripId 제안.
+   * 있으면 UI가 「기존 여행 업데이트 / 새 여행으로 복제 / 취소」를 고르게 한다.
+   */
+  async inspectImportTarget(rawDoc) {
+    await this._saveActiveSnapshot();
+    const doc = rawDoc || {};
+    const tripId = String(doc.tripId || '');
+    const existing = this.findTripById(tripId);
+    const active = !!existing && this.activeTripId === tripId;
+    const live = active && this.state.trip ? (Number(this.state.trip.revision) || existing.revision) : null;
+    const newTripId = makeTripId({
+      startDate: (doc.trip && doc.trip.startDate) || '',
+      title: (doc.trip && doc.trip.title) || '',
+      sourceTripId: tripId,
+      taken: (this.trips || []).map((e) => e.id).concat([tripId]),
+    });
+    return {
+      exists: !!existing,
+      tripId,
+      active,
+      currentRevision: existing ? (live != null ? live : (Number(existing.revision) || 0)) : null,
+      currentTitle: existing ? existing.title || '' : '',
+      currentUpdatedAt: existing ? existing.updatedAt || '' : '',
+      incomingRevision: Number(doc.revision) || 0,
+      incomingUpdatedAt: doc.updatedAt || '',
+      incomingTitle: (doc.trip && doc.trip.title) || '',
+      newTripId,
+    };
+  }
+
+  /**
+   * JSON 문서 적재.
+   *  · mode='update'(기본): 같은 tripId의 여행이 이 기기에 있으면 그 여행 자리로(있으면 그 여행으로 전환), 없으면 지금 보고 있는 여행 자리를 채운다.
+   *  · mode='clone': 새 tripId(trp_YYYYMMDD_지역slug)를 발급해 「새 여행」으로 복제하고 그 여행을 연다.
+   */
+  async importDoc(rawDoc, { label = 'JSON 가져오기', mode = 'update', newTripId = null } = {}) {
     const v = validateImportDoc(rawDoc);
     if (!v.ok) return { ok: false, errors: v.errors, warnings: v.warnings, summary: null };
+    const incomingId = String(v.doc.tripId || '');
+
+    if (mode === 'clone') {
+      await this._saveActiveSnapshot();
+      const doc = clone(v.doc);
+      const id = String(newTripId || '').trim() || makeTripId({
+        startDate: (doc.trip && doc.trip.startDate) || '', title: (doc.trip && doc.trip.title) || '',
+        sourceTripId: incomingId, taken: (this.trips || []).map((e) => e.id),
+      });
+      if (this.findTripById(id)) return { ok: false, errors: [`이미 쓰고 있는 tripId입니다: ${id}`], warnings: [], summary: null };
+      doc.tripId = id;
+      doc.revision = 1;
+      doc.updatedAt = isoNow();
+      if (doc.trip) doc.trip.title = `${doc.trip.title || '여행'} (복제)`.slice(0, 80);
+      doc.auditLog = [{ id: genId('chg'), entityType: 'trip', entityId: id, change: 'import-clone', at: doc.updatedAt, summary: `JSON 가져오기로 새 여행 복제 (원본 ${incomingId})` }];
+      const v2 = validateImportDoc(doc);
+      if (!v2.ok) return { ok: false, errors: v2.errors, warnings: v2.warnings, summary: null };
+      this.trips.push({
+        id, title: doc.trip.title, startDate: doc.trip.startDate, endDate: doc.trip.endDate,
+        updatedAt: doc.updatedAt, dayCount: doc.days.length,
+        stopCount: doc.stops.filter((s) => s.type !== 'note').length, revision: 1,
+      });
+      this.activeTripId = id;
+      await this._loadDocInternal(doc, { source: 'import-clone', preservePhotos: true });
+      this._undoStack = [];
+      await this._saveActiveSnapshot();
+      this._notify('trip-switch');
+      return { ok: true, errors: [], warnings: v2.warnings, summary: v2.summary, mode: 'clone', tripId: id };
+    }
+
+    // 같은 tripId의 여행이 다른 자리에 있으면 그 여행으로 전환한 뒤 그 자리에 적재한다
+    const existing = this.findTripById(incomingId);
+    if (existing && existing.id !== this.activeTripId) {
+      await this.switchTrip(existing.id);
+    }
     const snapshot = this.exportDoc({ includeSensitive: true, includeMemos: true, includePhotos: true });
     await this._loadDocInternal(v.doc, { source: 'import', preservePhotos: true });
     // 다중 여행: 가져온 문서는 지금 보고 있는 여행 자리를 그대로 채운다 (활성 여행 id 유지)
@@ -1777,7 +1900,7 @@ export class TripStore {
     this._undoStack.push({ label, at: isoNow(), by: this.me, ops: [], snapshot });
     if (this._undoStack.length > UNDO_LIMIT) this._undoStack.shift();
     this._notify('import');
-    return { ok: true, errors: [], warnings: v.warnings, summary: v.summary };
+    return { ok: true, errors: [], warnings: v.warnings, summary: v.summary, mode: 'update', tripId: this.activeTripId };
   }
 
   /** 문서를 스토어 + IndexedDB 에 통째로 적재 (revision/updatedBy 등 정규화) */

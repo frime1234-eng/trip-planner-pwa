@@ -315,6 +315,13 @@ function offsetDayLabel(dayOffset) {
   return dayOffset > 0 ? `+${dayOffset}일` : '';
 }
 
+/** 여유(분) 값이 null·undefined·NaN·빈 문자열이면 null — '여유 null분' 같은 표시를 막는다 */
+function finiteSlackMinutes(v) {
+  if (v == null || v === '') return null;
+  const n = Number(v);
+  return Number.isFinite(n) ? Math.round(n) : null;
+}
+
 function liveSlack(rows, localMinutes, live) {
   const fixedRows = rows.filter((r) => r.stop.fixed && r.plannedStartMin != null);
   if (!fixedRows.length) return null;
@@ -617,26 +624,31 @@ function renderTodayView() {
     if (m.slack) {
       const t = m.slack.target;
       const tName = `${t.number}. ${t.stop.title}`;
+      // v1.8.1-local: null·undefined·NaN → '여유 null분'이 찍히던 버그 수정(값이 없으면 숫자 없이 '미확인')
+      const slackMin = finiteSlackMinutes(m.slack.slack);
       if (m.slack.type === 'delay') {
-        slackVal = `${formatDuration(m.slack.slack)} 지연`;
+        const lateMin = slackMin == null ? 0 : slackMin;
+        slackVal = `${formatDuration(lateMin)} 지연`;
         slackSub = `다음 고정: ${tName} (${formatTime(t.plannedStartMin)})`;
         slackCls = 'is-danger';
-        slackBanner = `<div class="slack-banner slack-danger">⚠ 다음 고정 예약 <strong>${esc(tName)} ${esc(formatTime(t.plannedStartMin))}</strong>까지 <strong>${esc(formatDuration(m.slack.slack))} 지연</strong> 경고 — 일정 화면에서 시각을 조정하세요.</div>`;
+        slackBanner = `<div class="slack-banner slack-danger">⚠ 다음 고정 예약 <strong>${esc(tName)} ${esc(formatTime(t.plannedStartMin))}</strong>까지 <strong>${esc(formatDuration(lateMin))} 지연</strong> 경고 — 일정 화면에서 시각을 조정하세요.</div>`;
       } else if (m.slack.type === 'tight') {
-        slackVal = `여유 ${m.slack.slack}분`;
+        slackVal = `여유 ${slackMin == null ? 0 : slackMin}분`;
         slackSub = `다음 고정: ${tName} (${formatTime(t.plannedStartMin)})`;
         slackCls = 'is-warn';
-        slackBanner = `<div class="slack-banner slack-warn">⏳ 다음 고정 예약 <strong>${esc(tName)}</strong>까지 여유가 <strong>${m.slack.slack}분</strong>뿐이에요.</div>`;
-      } else if (m.slack.type === 'unknown') {
+        slackBanner = `<div class="slack-banner slack-warn">⏳ 다음 고정 예약 <strong>${esc(tName)}</strong>까지 여유가 <strong>${slackMin == null ? 0 : slackMin}분</strong>뿐이에요.</div>`;
+      } else if (m.slack.type === 'unknown' || slackMin == null) {
         slackVal = '미확인';
-        slackSub = `다음 고정: ${tName} (${formatTime(t.plannedStartMin)}) · 이동시간 미확인`;
+        slackSub = `다음 고정: ${tName} (${formatTime(t.plannedStartMin)}) · ${m.slack.type === 'unknown' ? '이동시간 미확인' : '여행 시작 후 실시간 계산'}`;
         slackCls = 'is-warn';
-        slackBanner = `<div class="slack-banner slack-warn">❔ 다음 고정 예약 <strong>${esc(tName)} ${esc(formatTime(t.plannedStartMin))}</strong>까지 여유를 계산하려면 이동시간을 입력해야 합니다.</div>`;
+        slackBanner = m.slack.type === 'unknown'
+          ? `<div class="slack-banner slack-warn">❔ 다음 고정 예약 <strong>${esc(tName)} ${esc(formatTime(t.plannedStartMin))}</strong>까지 여유를 계산하려면 이동시간을 입력해야 합니다.</div>`
+          : `<div class="slack-banner slack-warn">❔ 다음 고정 예약 <strong>${esc(tName)} ${esc(formatTime(t.plannedStartMin))}</strong>까지 여유는 여행 기간(현지 시각)에 실시간으로 계산됩니다.</div>`;
       } else {
-        slackVal = m.slack.slack != null ? `${formatDuration(m.slack.slack)} 남음` : `여유 ${m.slack.slack}분`;
+        slackVal = `${formatDuration(slackMin)} 남음`;
         slackSub = `다음 고정: ${tName} (${formatTime(t.plannedStartMin)})${m.slack.firstStopLive ? ' · 시작까지' : ' · 도착 예상 기준'}`;
         slackCls = 'is-ok';
-        slackBanner = `<div class="slack-banner slack-ok">✅ 다음 고정 예약 <strong>${esc(tName)} ${esc(formatTime(t.plannedStartMin))}</strong>까지 여유 <strong>${m.slack.slack != null ? esc(formatDuration(m.slack.slack)) : '충분'}</strong>.</div>`;
+        slackBanner = `<div class="slack-banner slack-ok">✅ 다음 고정 예약 <strong>${esc(tName)} ${esc(formatTime(t.plannedStartMin))}</strong>까지 여유 <strong>${esc(formatDuration(slackMin))}</strong>.</div>`;
       }
     }
 
@@ -2367,13 +2379,17 @@ function renderShareView() {
       irHtml = `<div class="notice notice-danger mt-8"><strong>가져올 수 없어요</strong><br>${v.errors.slice(0, 12).map(esc).join('<br>')}</div>`;
     } else {
       const sm = v.summary;
+      const sameTrip = store.findTripById(sm.tripId);
+      const sameTripHtml = sameTrip
+        ? `<div class="notice notice-warn mt-8">🔁 <strong>같은 tripId</strong>의 여행이 이 기기에 이미 있어요 — 현재 revision <strong>${esc(String(sameTrip.revision ?? 0))}</strong> · 가져올 문서 revision <strong>${esc(String(sm.revision ?? 0))}</strong>.<br>「가져오기」를 누르면 <strong>기존 여행 업데이트</strong> / <strong>새 여행으로 복제(새 tripId 발급)</strong> / 취소 중에 고릅니다.</div>`
+        : '';
       irHtml = `<div class="notice ${v.warnings.length ? 'notice-warn' : 'notice-ok'} mt-8">
-        <strong>검증 통과 · ${esc(sm.title)}</strong> (${esc(sm.tripId)})<br>
+        <strong>검증 통과 · ${esc(sm.title)}</strong> (${esc(sm.tripId)}) · revision ${esc(String(sm.revision ?? 0))}<br>
         일차 ${sm.days} · 장소 ${sm.stops} · 메모 ${sm.notes} · 채택안 ${sm.adoptedVariants} · 후보 ${sm.wishlist} · 지출 ${sm.expenses} · 사진 ${sm.photos}${sm.missingPhotos ? ` · <strong>누락 첨부 ${sm.missingPhotos}개</strong>` : ''}
         ${v.warnings.length ? `<br>⚠ ${v.warnings.map(esc).join('<br>⚠ ')}` : ''}
-      </div>
+      </div>${sameTripHtml}
       <div class="flex gap-8 mt-8 flex-wrap">
-        <button class="btn btn-primary" data-action="import-apply">현재 데이터를 이 문서로 교체</button>
+        <button class="btn btn-primary" data-action="import-apply">${sameTrip ? '가져오기 — 업데이트/복제 선택' : '현재 데이터를 이 문서로 교체'}</button>
         <button class="btn" data-action="import-clear">미리보기 닫기</button>
       </div>`;
     }
@@ -2382,6 +2398,7 @@ function renderShareView() {
     <div class="panel">
       <div class="panel-title">📥 JSON 가져오기 · 복원</div>
       <div class="panel-sub">내보낸 JSON 파일을 불러오면 일차·장소 수와 채택안을 확인한 뒤 교체합니다. 교체 직후에는 ↶ 되돌리기 1단계로 원래대로 돌릴 수 있어요. 사진은 기기 로컬이라 다른 기기 JSON에는 없습니다(누락 첨부로 표시).</div>
+      <div class="notice mt-8">🔑 <strong>tripId 규칙</strong>: <code>trp_YYYYMMDD_지역slug</code> (예: <code>trp_20270120_bali</code>). 같은 여행을 다시 보낼 때는 <strong>같은 tripId를 유지하고 revision만 +1</strong> 합니다. 이미 있는 tripId를 가져오면 <strong>기존 여행 업데이트</strong>(revision 비교 표시)와 <strong>새 여행으로 복제</strong>(새 tripId 발급) 중에 고릅니다.</div>
       <div class="field"><label>파일 선택</label><input class="input" type="file" id="import-file" accept=".json,application/json" data-change="import-file"></div>
       <div class="field"><label>또는 JSON 붙여넣기</label><textarea class="textarea code-area" id="import-text" data-bind="importText" placeholder='{"schemaVersion":"trip-planner-v1.1", ...}'>${esc(ui.importText || '')}</textarea></div>
       <button class="btn" data-action="import-validate">검증·미리보기</button>
@@ -2832,7 +2849,7 @@ function renderStopInfoView(stop, day) {
       <dt>일차</dt><dd>${day ? `Day ${day.dayNum} · ${esc(formatDateKo(day.date))}` : '—'}</dd>
       <dt>시작 시각</dt><dd>${stop.startTime ? `${esc(stop.startTime)} (현지)` : '미정'} · ${stop.fixed ? '🔒 고정 예약' : '유동'}</dd>
       <dt>종료 시각</dt><dd>${esc(endText)}</dd>
-      <dt>체류 / 여유</dt><dd>${esc(formatDuration(effectiveDurationMin(stop)))} / ${esc(formatDuration(stop.bufferMin))}</dd>
+      <dt>체류 / 여유</dt><dd>${esc(formatDuration(effectiveDurationMin(stop)))} / ${esc(formatDuration(stop.bufferMin ?? 0))}</dd>
       <dt>주소</dt><dd>${stop.address ? esc(stop.address) : '—'}</dd>
       <dt>좌표</dt><dd>${stop.lat != null && stop.lng != null ? `${esc(String(stop.lat))}, ${esc(String(stop.lng))}` : '— (지도 핀·좌표 직접 입력 가능)'}</dd>
       <dt>예약 상태</dt><dd>${stop.bookingStatus ? `<span class="pill ${bookingPillClass(stop.bookingStatus)}">${esc(stop.bookingStatus)}</span>` : '—'}</dd>
@@ -2985,6 +3002,10 @@ function renderModal() {
   }
   if (m.type === 'time-plan') {
     root.innerHTML = renderTimePlanModal(m);
+    return;
+  }
+  if (m.type === 'import-conflict') {
+    root.innerHTML = renderImportConflictModal(m);
     return;
   }
   if (m.type === 'promote-wish') {
@@ -3212,6 +3233,42 @@ function renderTimePlanModal(m) {
       <div class="modal-foot">
         <button class="btn" data-action="modal-close">취소</button>
         <button class="btn btn-primary" data-action="time-plan-apply" ${changes.length ? '' : 'disabled'}>${changes.length}곳 시각 적용</button>
+      </div>
+    </div>`;
+}
+
+function renderImportConflictModal(m) {
+  const i = m.info || {};
+  const sm = m.summary || {};
+  const cur = Number(i.currentRevision ?? 0);
+  const inc = Number(i.incomingRevision ?? 0);
+  const tz = store.getTrip().homeTz || 'Asia/Seoul';
+  const curAt = i.currentUpdatedAt ? formatDateTimeInTz(i.currentUpdatedAt, tz) : '';
+  const incAt = i.incomingUpdatedAt ? formatDateTimeInTz(i.incomingUpdatedAt, tz) : '';
+  let verdict; let verdictCls;
+  if (inc > cur) { verdict = `가져올 문서가 더 새로워요 (revision +${inc - cur})`; verdictCls = 'notice-ok'; }
+  else if (inc === cur) { verdict = 'revision이 같아요 — 내용이 다르면 업데이트가 덮어씁니다'; verdictCls = 'notice-warn'; }
+  else { verdict = `가져올 문서가 더 오래됐어요 (현재 revision이 ${cur - inc} 높음) — 덮어쓰면 최신 내용이 사라질 수 있어요`; verdictCls = 'notice-danger'; }
+  const warnHtml = (m.warnings && m.warnings.length) ? `<div class="notice notice-warn mt-8">⚠ ${m.warnings.map(esc).join('<br>⚠ ')}</div>` : '';
+  return `
+    <div class="modal modal-wide" role="dialog" aria-modal="true">
+      <div class="modal-head"><div class="modal-title">
+        📥 같은 tripId 감지 — 어떻게 가져올까요?
+      </div><button class="icon-btn" data-action="modal-close">✕</button></div>
+      <div class="modal-body">
+        <div class="hint mb-8">이 기기에 <strong>${esc(i.tripId)}</strong> 여행이 이미 있어요. 가져온 문서 <strong>『${esc(sm.title || i.incomingTitle || '')}』</strong> (일차 ${esc(String(sm.days ?? '—'))} · 장소 ${esc(String(sm.stops ?? '—'))})</div>
+        <div class="notice ${verdictCls}">${esc(verdict)}</div>
+        <div class="settle-person"><span class="grow"><strong>기존 여행</strong>『${esc(i.currentTitle || '')}』</span><span class="pill pill-muted">revision ${cur}</span>${i.active ? '<span class="pill pill-ok">지금 보고 있는 여행</span>' : ''}</div>
+        <div class="hint">${curAt ? `마지막 수정 ${esc(curAt)} (현지/한국 기준 ${esc(tz)})` : '저장된 수정 시각 없음'}</div>
+        <div class="settle-person mt-8"><span class="grow"><strong>가져올 문서</strong>『${esc(sm.title || i.incomingTitle || '')}』</span><span class="pill pill-blue">revision ${inc}</span></div>
+        <div class="hint">${incAt ? `문서 수정 시각 ${esc(incAt)} (${esc(tz)})` : '문서 수정 시각 없음'}</div>
+        ${warnHtml}
+        <div class="section-label">두 가지 방법 중 하나를 고르세요</div>
+        <div class="history-item"><span class="grow"><strong>① 기존 여행 업데이트</strong> — 같은 tripId의 여행을 이 문서로 덮어씁니다 (revision ${esc(String(inc))}으로). 지금보다 오래된 문서면 최신 내용이 사라질 수 있어요.</span><button class="btn btn-primary btn-sm" data-action="import-do-update">기존 여행 업데이트</button></div>
+        <div class="history-item"><span class="grow"><strong>② 새 여행으로 복제</strong> — 새 tripId <code>${esc(i.newTripId || '')}</code>를 발급해 별도의 여행으로 추가합니다. 지금 여행은 그대로 남아요. (복제한 여행은 revision 1부터 시작)</span><button class="btn btn-sm" data-action="import-do-clone">새 여행으로 복제</button></div>
+      </div>
+      <div class="modal-foot">
+        <button class="btn" data-action="modal-close">취소</button>
       </div>
     </div>`;
 }
@@ -4357,9 +4414,15 @@ const actions = {
     ui.importResult = { raw, v: validateImportDoc(raw) };
   },
   'import-clear': () => { ui.importResult = null; ui.importText = ''; },
-  'import-apply': () => {
+  'import-apply': async () => {
     const ir = ui.importResult;
     if (!ir || !ir.v || !ir.v.ok) { toast('검증을 통과한 문서가 없습니다.', 'warn'); return; }
+    // v1.8.1-local: 같은 tripId가 이미 있으면 업데이트/복제/취소를 고르게 한다
+    const info = await store.inspectImportTarget(ir.raw);
+    if (info.exists) {
+      ui.modal = { type: 'import-conflict', info, summary: ir.v.summary, warnings: ir.v.warnings || [] };
+      return;
+    }
     const sm = ir.v.summary;
     openConfirm({
       title: 'JSON 가져오기 — 현재 데이터 교체', confirmLabel: '교체하기', danger: true,
@@ -4374,6 +4437,32 @@ const actions = {
         }
       },
     });
+  },
+  'import-do-update': async () => {
+    const ir = ui.importResult;
+    if (!ir || !ir.v || !ir.v.ok) { toast('검증을 통과한 문서가 없습니다.', 'warn'); return; }
+    const res = await store.importDoc(ir.raw, { label: 'JSON 가져오기 (기존 여행 업데이트)', mode: 'update' });
+    ui.modal = null;
+    if (res.ok) {
+      ui.importResult = null; ui.importText = ''; ui.dayId = null; ui.variantView = {}; ui.sheet = null; ui.tripsCache = null;
+      toast(`기존 여행을 업데이트했어요 — ${res.tripId} · revision ${res.summary.revision} · 일차 ${res.summary.days} · 장소 ${res.summary.stops}`, 'ok');
+    } else {
+      toast(res.errors.join(' / '), 'danger', 4500);
+    }
+  },
+  'import-do-clone': async () => {
+    const ir = ui.importResult;
+    const m = ui.modal;
+    if (!ir || !ir.v || !ir.v.ok) { toast('검증을 통과한 문서가 없습니다.', 'warn'); return; }
+    const newTripId = m && m.type === 'import-conflict' && m.info ? m.info.newTripId : null;
+    const res = await store.importDoc(ir.raw, { label: 'JSON 가져오기 (새 여행으로 복제)', mode: 'clone', newTripId });
+    ui.modal = null;
+    if (res.ok) {
+      ui.importResult = null; ui.importText = ''; ui.dayId = null; ui.variantView = {}; ui.sheet = null; ui.tripsCache = null;
+      toast(`새 여행으로 복제했어요 — 새 tripId ${res.tripId} · 일차 ${res.summary.days} · 장소 ${res.summary.stops}`, 'ok');
+    } else {
+      toast(res.errors.join(' / '), 'danger', 4500);
+    }
   },
   'ai-snapshot-download': () => {
     const snap = buildAISnapshot(store);
