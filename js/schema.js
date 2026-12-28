@@ -74,4 +74,7 @@ export const NO_CACHE_HOSTS = [
   'nominatim.openstreetmap.org',
   'router.project-osrm.org',
   'unpkg.com',
+  'maps.googleapis.com',
+  'places.googleapis.com',
+  'maps.gstatic.com',
 ];

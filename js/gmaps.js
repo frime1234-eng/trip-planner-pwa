@@ -1,0 +1,873 @@
+// js/gmaps.js — Google Maps JavaScript API(한국어·region=KR) 동적 로더 + 지도/번호 핀/동선/InfoWindow
+//                + Places API (New) 2단계 비용 절감형 검색(Text Search → 클릭 시 Place Details)
+//
+// 정책
+//  · 키가 없거나 로드·인증(gm_authFailure) 실패 시 예외를 밖으로 던지지 않고 결과로 알려 준다 →
+//    app.js 가 무료 Leaflet(OpenStreetMap) 지도로 깔끔하게 폴백하고 토스트/배너를 띄운다.
+//  · 지도 스크립트는 중복 로드하지 않는다(같은 키로 로딩 중이면 같은 Promise 재사용).
+//  · Places API (New) 는 2단계:
+//      1) Text Search(검색 버튼/Enter 로만): 가벼운 필드만 요청(displayName·formattedAddress·location·
+//         rating·userRatingCount·primaryTypeDisplayName·googleMapsURI + id).
+//      2) Place Details(결과 카드의 「상세 보기」를 누를 때만): regularOpeningHours·nationalPhoneNumber·
+//         internationalPhoneNumber·websiteUri + 대표 사진 1장(photos[0].name → media 1회).
+//  · 검색 결과·상세는 메모리/localStorage 에 캐시해 같은 질의로 다시 과금되지 않게 한다.
+//  · 외부 Google Maps·Places 응답은 서비스 워커가 캐시하지 않는다(sw.js 교차 출처 통과 + NO_CACHE_HOSTS).
+
+import { MAPS_CONFIG, getGoogleMapsApiKey } from './maps-config.js';
+import { googleMapsSearchUrl } from './map.js';
+
+export const GOOGLE_MAPS_SCRIPT_ID = 'google-maps-js-sdk';
+export const GOOGLE_MAPS_SCRIPT_BASE = 'https://maps.googleapis.com/maps/api/js';
+export const DEMO_MAP_ID = 'DEMO_MAP_ID';
+
+export const PLACES_API_BASE = 'https://places.googleapis.com/v1';
+export const PLACES_TEXT_SEARCH_URL = `${PLACES_API_BASE}/places:searchText`;
+export const PLACES_DETAILS_URL_BASE = `${PLACES_API_BASE}/places/`;
+export const PLACES_PHOTO_URL_BASE = `${PLACES_API_BASE}/`;
+
+// 1단계(검색 목록) — 가벼운 필드만 (비용 절감). id 는 2단계 상세 조회의 열쇠라 함께 받는다.
+export const PLACES_SEARCH_FIELDS = Object.freeze([
+  'places.id',
+  'places.displayName',
+  'places.formattedAddress',
+  'places.location',
+  'places.rating',
+  'places.userRatingCount',
+  'places.primaryTypeDisplayName',
+  'places.googleMapsUri',
+]);
+export const PLACES_SEARCH_FIELD_MASK = PLACES_SEARCH_FIELDS.join(',');
+
+// 2단계(사용자가 「상세 보기」를 누를 때만) — 영업시간·전화번호·웹사이트·대표 사진 1장.
+export const PLACES_DETAIL_FIELDS = Object.freeze([
+  'id',
+  'displayName',
+  'formattedAddress',
+  'location',
+  'regularOpeningHours',
+  'nationalPhoneNumber',
+  'internationalPhoneNumber',
+  'websiteUri',
+  'googleMapsUri',
+  'photos.name',
+  'photos.widthPx',
+  'photos.heightPx',
+]);
+export const PLACES_DETAIL_FIELD_MASK = PLACES_DETAIL_FIELDS.join(',');
+
+export const GOOGLE_AUTH_FAILURE_MESSAGE =
+  'Google Maps 키 인증에 실패했어요. 키의 웹사이트 제한(https://frime1234-eng.github.io/*)과 결제 계정 등록을 확인하세요. 지금은 무료 OpenStreetMap 지도로 표시합니다.';
+export const GOOGLE_LOAD_ERROR_MESSAGE =
+  'Google Maps를 불러오지 못했어요. 네트워크를 확인하거나 잠시 뒤 다시 시도하세요. 지금은 무료 OpenStreetMap 지도를 사용합니다.';
+
+const GOOGLE_SEARCH_CACHE_KEY = 'trip_google_places_search_cache_v1';
+const GOOGLE_DETAIL_CACHE_KEY = 'trip_google_place_details_cache_v1';
+const CACHE_LIMIT = 40;
+const memCache = new Map();
+
+const esc = (s) => String(s == null ? '' : s)
+  .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+  .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+
+function readCache(key) {
+  if (memCache.has(key)) return memCache.get(key);
+  let obj = {};
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage) obj = JSON.parse(localStorage.getItem(key) || '{}') || {};
+  } catch (e) { obj = {}; }
+  memCache.set(key, obj);
+  return obj;
+}
+
+function writeCache(key, obj) {
+  // 캐시가 무한정 커지지 않게 최근 항목만 남긴다
+  const keys = Object.keys(obj);
+  if (keys.length > CACHE_LIMIT) {
+    for (const k of keys.slice(0, keys.length - CACHE_LIMIT)) delete obj[k];
+  }
+  memCache.set(key, obj);
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage) localStorage.setItem(key, JSON.stringify(obj));
+  } catch (e) { /* 저장 공간 부족·프라이빗 모드 무시 */ }
+}
+
+export function clearGooglePlacesCache() {
+  memCache.delete(GOOGLE_SEARCH_CACHE_KEY);
+  memCache.delete(GOOGLE_DETAIL_CACHE_KEY);
+  try {
+    if (typeof localStorage !== 'undefined' && localStorage) {
+      localStorage.removeItem(GOOGLE_SEARCH_CACHE_KEY);
+      localStorage.removeItem(GOOGLE_DETAIL_CACHE_KEY);
+    }
+  } catch (e) { /* ignore */ }
+}
+
+// ---------- 1) 스크립트 URL · 동적 로더 ----------
+
+/**
+ * Google Maps JavaScript API 로더 URL.
+ * 예: https://maps.googleapis.com/maps/api/js?key=...&language=ko&region=KR&loading=async&v=weekly
+ * (키는 파라미터로만 전달하며 로그·문자열 메시지에 남기지 않는다)
+ */
+export function buildGoogleMapsScriptUrl(apiKey, { language, region, callback } = {}) {
+  const key = String(apiKey || '').trim();
+  const params = new URLSearchParams();
+  params.set('key', key);
+  params.set('language', language || MAPS_CONFIG.language || 'ko');
+  params.set('region', region || MAPS_CONFIG.region || 'KR');
+  params.set('loading', 'async');
+  params.set('v', 'weekly');
+  if (callback) params.set('callback', callback);
+  return `${GOOGLE_MAPS_SCRIPT_BASE}?${params.toString()}`;
+}
+
+let loaderState = { key: '', status: 'idle', error: '', code: '' }; // idle | loading | ready | error
+let loadPromise = null;
+let authFailedFor = ''; // gm_authFailure 로 실패한 키 (다른 키로 다시 시도하면 해제)
+let finishPending = null;
+let libraryState = { maps: null, marker: null };
+const failureListeners = new Set();
+
+function removeScriptEl() {
+  if (typeof document === 'undefined') return;
+  const el = document.getElementById(GOOGLE_MAPS_SCRIPT_ID);
+  if (el && el.parentNode) el.parentNode.removeChild(el);
+}
+
+function emitLateFailure(message, code) {
+  for (const fn of failureListeners) {
+    try { fn({ message, code }); } catch (e) { /* listener 오류 무시 */ }
+  }
+}
+
+/**
+ * gm_authFailure 전역 훅 — 키 제한(웹사이트·API 제한)/결제 미등록 등 인증 오류를 즉시 감지한다.
+ * 로드 중이면 로더 Promise 를 auth-failure 로 끝내고, 이미 로드된 뒤(지연 오류)면 구독자(app.js)에게 알린다.
+ */
+export function handleGoogleAuthFailure() {
+  const key = loaderState.key || getGoogleMapsApiKey();
+  authFailedFor = key;
+  const message = GOOGLE_AUTH_FAILURE_MESSAGE;
+  const hadPending = !!finishPending;
+  loaderState = { key, status: 'error', error: message, code: 'auth-failure' };
+  loadPromise = null;
+  removeScriptEl();
+  if (hadPending) {
+    const finish = finishPending;
+    finishPending = null;
+    finish({ ok: false, code: 'auth-failure', error: message });
+  } else {
+    emitLateFailure(message, 'auth-failure');
+  }
+}
+
+function installAuthFailureHook() {
+  if (typeof window === 'undefined') return;
+  window.gm_authFailure = () => handleGoogleAuthFailure();
+}
+
+/** 지연 인증 오류(이미 로드된 뒤 gm_authFailure) 구독 */
+export function onGoogleMapsError(listener) {
+  if (typeof listener !== 'function') return () => {};
+  failureListeners.add(listener);
+  return () => failureListeners.delete(listener);
+}
+
+export function getGoogleMapsLoaderState() {
+  return { ...loaderState, authFailed: !!authFailedFor && authFailedFor === loaderState.key };
+}
+
+export function isGoogleMapsReady() {
+  return typeof window !== 'undefined'
+    && !!window.google && !!window.google.maps
+    && loaderState.status === 'ready';
+}
+
+async function waitForLibraries() {
+  const g = window.google;
+  if (!g || !g.maps) throw new Error('maps-missing');
+  let mapsLib = g.maps;
+  let markerLib = null;
+  if (typeof g.maps.importLibrary === 'function') {
+    try {
+      const m = await g.maps.importLibrary('maps');
+      if (m) mapsLib = m;
+    } catch (e) { /* importLibrary 실패해도 전역 google.maps 로 진행 */ }
+    try {
+      markerLib = await g.maps.importLibrary('marker');
+    } catch (e) { markerLib = null; }
+  }
+  return { maps: mapsLib || g.maps, marker: markerLib };
+}
+
+/**
+ * Google Maps JS API 동적 로드 (중복 로드 방지 · 실패 시 결과 객체로 알림).
+ * @param {string} apiKey
+ * @param {{language?:string, region?:string, timeoutMs?:number}} options
+ * @returns {Promise<{ok:boolean, code?:string, error?:string}>}
+ */
+export function loadGoogleMaps(apiKey, options = {}) {
+  const key = String(apiKey || getGoogleMapsApiKey() || '').trim();
+  if (!key) {
+    return Promise.resolve({ ok: false, code: 'no-key', error: 'Google Maps API 키가 설정되지 않았어요.' });
+  }
+  if (typeof window === 'undefined' || typeof document === 'undefined') {
+    return Promise.resolve({ ok: false, code: 'no-window', error: GOOGLE_LOAD_ERROR_MESSAGE });
+  }
+  // 다른 키로 다시 시도하는 경우에만 이전 인증 실패를 해제한다
+  if (authFailedFor && authFailedFor !== key) authFailedFor = '';
+  if (loaderState.status === 'ready' && loaderState.key === key && isGoogleMapsReady() && !authFailedFor) {
+    return Promise.resolve({ ok: true });
+  }
+  if (loaderState.status === 'loading' && loaderState.key === key && loadPromise) {
+    return loadPromise;
+  }
+  if (authFailedFor === key) {
+    return Promise.resolve({ ok: false, code: 'auth-failure', error: GOOGLE_AUTH_FAILURE_MESSAGE });
+  }
+
+  // 같은 키의 이전 스크립트/실패 흔적 정리
+  removeScriptEl();
+  if (window.google && loaderState.key && loaderState.key !== key) {
+    try { delete window.google; } catch (e) { window.google = undefined; }
+  }
+  libraryState = { maps: null, marker: null };
+  installAuthFailureHook();
+
+  loaderState = { key, status: 'loading', error: '', code: '' };
+  const timeoutMs = Math.max(1000, Number(options.timeoutMs) || 12000);
+
+  const promise = new Promise((resolve) => {
+    let settled = false;
+    const done = (result) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      if (finishPending === done) finishPending = null;
+      if (result.ok) {
+        loaderState = { key, status: 'ready', error: '', code: '' };
+      } else {
+        loaderState = { key, status: 'error', error: result.error || GOOGLE_LOAD_ERROR_MESSAGE, code: result.code || 'load-error' };
+        loadPromise = null;
+        removeScriptEl();
+      }
+      resolve(result);
+    };
+    const timer = setTimeout(() => {
+      done({ ok: false, code: 'timeout', error: 'Google Maps 응답이 없어 시간 초과했어요. 무료 OpenStreetMap 지도로 표시합니다.' });
+    }, timeoutMs);
+    finishPending = done;
+
+    const script = document.createElement('script');
+    script.id = GOOGLE_MAPS_SCRIPT_ID;
+    script.async = true;
+    script.defer = true;
+    script.setAttribute('data-provider', 'google-maps-ko');
+    script.src = buildGoogleMapsScriptUrl(key, { language: options.language, region: options.region });
+    script.onload = async () => {
+      if (authFailedFor === key) return done({ ok: false, code: 'auth-failure', error: GOOGLE_AUTH_FAILURE_MESSAGE });
+      try {
+        const libs = await waitForLibraries();
+        if (authFailedFor === key) return done({ ok: false, code: 'auth-failure', error: GOOGLE_AUTH_FAILURE_MESSAGE });
+        if (!window.google || !window.google.maps) throw new Error('maps-missing');
+        libraryState = libs || { maps: window.google.maps, marker: null };
+        done({ ok: true });
+      } catch (e) {
+        done({ ok: false, code: 'load-error', error: GOOGLE_LOAD_ERROR_MESSAGE });
+      }
+    };
+    script.onerror = () => done({ ok: false, code: 'network-error', error: GOOGLE_LOAD_ERROR_MESSAGE });
+    (document.head || document.documentElement).appendChild(script);
+  });
+
+  loadPromise = promise;
+  return promise;
+}
+
+/** 로더 상태 만 초기화(오류 구독자는 유지) — 키를 다시 저장해 재시도할 때 사용 */
+export function resetGoogleMapsLoader() {
+  removeScriptEl();
+  loaderState = { key: '', status: 'idle', error: '', code: '' };
+  loadPromise = null;
+  authFailedFor = '';
+  finishPending = null;
+  libraryState = { maps: null, marker: null };
+}
+
+/** 테스트용: 로더 상태와 구독자까지 초기화 */
+export function __resetGoogleMapsLoaderForTest() {
+  resetGoogleMapsLoader();
+  failureListeners.clear();
+}
+
+// ---------- 2) Places API (New) — 2단계 검색 ----------
+
+/**
+ * 1단계: Text Search (New) 요청 — 가벼운 필드만.
+ * POST https://places.googleapis.com/v1/places:searchText
+ * X-Goog-FieldMask: places.id,places.displayName,places.formattedAddress,places.location,
+ *                   places.rating,places.userRatingCount,places.primaryTypeDisplayName,places.googleMapsUri
+ */
+export function buildPlacesSearchRequest(query, { apiKey, language, region, maxResults = 5 } = {}) {
+  const key = String(apiKey || getGoogleMapsApiKey() || '').trim();
+  const body = {
+    textQuery: String(query || '').trim(),
+    languageCode: language || MAPS_CONFIG.language || 'ko',
+    regionCode: region || MAPS_CONFIG.region || 'KR',
+    maxResultCount: Math.max(1, Math.min(20, Math.round(Number(maxResults) || 5))),
+  };
+  return {
+    url: PLACES_TEXT_SEARCH_URL,
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Goog-Api-Key': key,
+      'X-Goog-FieldMask': PLACES_SEARCH_FIELD_MASK,
+    },
+    body,
+  };
+}
+
+/**
+ * 2단계: Place Details (New) 요청 — 사용자가 「상세 보기」를 누를 때만.
+ * GET https://places.googleapis.com/v1/places/{placeId}?languageCode=ko
+ * X-Goog-FieldMask: regularOpeningHours,nationalPhoneNumber,internationalPhoneNumber,websiteUri,photos.name...
+ */
+export function buildPlaceDetailsRequest(placeId, { apiKey, language } = {}) {
+  const key = String(apiKey || getGoogleMapsApiKey() || '').trim();
+  const raw = String(placeId || '').trim();
+  const path = raw.startsWith('places/')
+    ? raw.split('/').map((seg) => encodeURIComponent(seg)).join('/')
+    : `places/${encodeURIComponent(raw)}`;
+  const params = new URLSearchParams();
+  params.set('languageCode', language || MAPS_CONFIG.language || 'ko');
+  return {
+    url: `${PLACES_API_BASE}/${path}?${params.toString()}`,
+    method: 'GET',
+    headers: {
+      'X-Goog-Api-Key': key,
+      'X-Goog-FieldMask': PLACES_DETAIL_FIELD_MASK,
+    },
+    body: null,
+  };
+}
+
+/** 대표 사진 1장 미디어 URL (상세를 열었을 때만 이미지로 요청됨) */
+export function buildPlacePhotoUrl(photoName, apiKey, { maxWidthPx = 800 } = {}) {
+  const name = String(photoName || '').trim().replace(/^\/+/, '');
+  const key = String(apiKey || getGoogleMapsApiKey() || '').trim();
+  if (!name || !key) return '';
+  const params = new URLSearchParams();
+  params.set('maxWidthPx', String(Math.max(1, Math.round(Number(maxWidthPx) || 800))));
+  params.set('key', key);
+  return `${PLACES_PHOTO_URL_BASE}${name}/media?${params.toString()}`;
+}
+
+function textOf(v) {
+  if (v == null) return '';
+  if (typeof v === 'string') return v;
+  if (typeof v === 'object' && typeof v.text === 'string') return v.text;
+  return String(v);
+}
+
+export function parsePlacesSearchResponse(data) {
+  const list = Array.isArray(data && data.places) ? data.places : [];
+  return list.map((p) => {
+    const loc = (p && p.location) || {};
+    const lat = Number(loc.latitude);
+    const lng = Number(loc.longitude);
+    const name = textOf(p.displayName) || String(p.formattedAddress || '').split(',')[0] || '';
+    const rating = p.rating != null && Number.isFinite(Number(p.rating)) ? Number(p.rating) : null;
+    const count = p.userRatingCount != null && Number.isFinite(Number(p.userRatingCount)) ? Number(p.userRatingCount) : null;
+    return {
+      placeId: p.id || p.name || '',
+      name,
+      displayName: p.formattedAddress || '',
+      lat,
+      lng,
+      rating,
+      userRatingCount: count,
+      primaryType: textOf(p.primaryTypeDisplayName) || String(p.primaryType || ''),
+      googleMapsURI: p.googleMapsUri || p.googleMapsURI || '',
+      source: 'google',
+    };
+  }).filter((r) => Number.isFinite(r.lat) && Number.isFinite(r.lng) && r.name);
+}
+
+export function parsePlaceDetailsResponse(data) {
+  const p = data || {};
+  const loc = p.location || {};
+  const lat = Number(loc.latitude);
+  const lng = Number(loc.longitude);
+  const weekday = (p.regularOpeningHours && Array.isArray(p.regularOpeningHours.weekdayDescriptions))
+    ? p.regularOpeningHours.weekdayDescriptions.filter((x) => typeof x === 'string')
+    : [];
+  const photo0 = (Array.isArray(p.photos) && p.photos.length) ? p.photos[0] : null;
+  const national = p.nationalPhoneNumber || '';
+  const international = p.internationalPhoneNumber || '';
+  return {
+    placeId: p.id || '',
+    name: textOf(p.displayName),
+    formattedAddress: p.formattedAddress || '',
+    lat: Number.isFinite(lat) ? lat : null,
+    lng: Number.isFinite(lng) ? lng : null,
+    phone: national || international || '',
+    nationalPhoneNumber: national,
+    internationalPhoneNumber: international,
+    websiteUri: p.websiteUri || p.websiteURI || '',
+    googleMapsURI: p.googleMapsUri || p.googleMapsURI || '',
+    weekdayDescriptions: weekday,
+    openingHoursText: weekday.join('\n'),
+    photoName: (photo0 && photo0.name) ? photo0.name : '',
+  };
+}
+
+function friendlyPlacesError(status, data) {
+  const apiMsg = data && data.error && data.error.message ? String(data.error.message) : '';
+  if (status === 403) return 'Places API 권한이 없어요 — Google Cloud에서 Places API (New) 사용 설정과 키 제한을 확인하세요.';
+  if (status === 429) return 'Places API 할당량을 초과했어요 — 잠시 뒤 다시 시도하세요.';
+  if (status === 400) return `Places API 요청 오류${apiMsg ? `: ${apiMsg}` : ''}`;
+  return `Places API 오류 (HTTP ${status})${apiMsg ? `: ${apiMsg}` : ''}`;
+}
+
+/**
+ * 1단계 검색 — Text Search (New). 실패하면 ok:false 를 돌려주고 app.js 가 Nominatim 으로 폴백한다.
+ * @returns {Promise<{ok:boolean, results?:Array, cached?:boolean, error?:string, provider?:string}>}
+ */
+export async function searchPlacesGoogle(query, { apiKey, language, region, maxResults = 5, fetchImpl } = {}) {
+  const q = String(query || '').trim();
+  if (q.length < 2) return { ok: false, error: '검색어를 2자 이상 입력하세요.', results: [] };
+  const key = String(apiKey || getGoogleMapsApiKey() || '').trim();
+  if (!key) return { ok: false, code: 'no-key', error: 'Google Maps API 키가 설정되지 않았어요.', results: [] };
+
+  const cache = readCache(GOOGLE_SEARCH_CACHE_KEY);
+  const ck = `${MAPS_CONFIG.language || 'ko'}|${q.toLowerCase().replace(/\s+/g, ' ')}`;
+  if (cache[ck] && Array.isArray(cache[ck].results)) {
+    return { ok: true, results: cache[ck].results, cached: true, provider: 'google' };
+  }
+
+  const req = buildPlacesSearchRequest(q, { apiKey: key, language, region, maxResults });
+  const doFetch = fetchImpl || (typeof fetch === 'function' ? fetch : null);
+  if (!doFetch) return { ok: false, code: 'no-fetch', error: '이 환경에서는 네트워크 검색을 사용할 수 없어요.', results: [] };
+  try {
+    const res = await doFetch(req.url, {
+      method: req.method,
+      headers: req.headers,
+      body: JSON.stringify(req.body),
+    });
+    if (!res.ok) {
+      let data = null;
+      try { data = await res.json(); } catch (e) { data = null; }
+      return { ok: false, status: res.status, error: friendlyPlacesError(res.status, data), results: [] };
+    }
+    const data = await res.json();
+    const results = parsePlacesSearchResponse(data);
+    const c = readCache(GOOGLE_SEARCH_CACHE_KEY);
+    c[ck] = { results, at: new Date().toISOString() };
+    writeCache(GOOGLE_SEARCH_CACHE_KEY, c);
+    return { ok: true, results, cached: false, provider: 'google' };
+  } catch (e) {
+    return { ok: false, code: 'network-error', error: `Google 장소 검색 실패: ${e && e.message ? e.message : e}`, results: [] };
+  }
+}
+
+/**
+ * 2단계 상세 — Place Details (New). 사용자가 「상세 보기」를 누를 때만 호출한다.
+ * @returns {Promise<{ok:boolean, details?:object, cached?:boolean, error?:string}>}
+ */
+export async function fetchPlaceDetails(placeId, { apiKey, language, fetchImpl } = {}) {
+  const id = String(placeId || '').trim();
+  if (!id) return { ok: false, error: '장소 ID가 없어요.' };
+  const key = String(apiKey || getGoogleMapsApiKey() || '').trim();
+  if (!key) return { ok: false, code: 'no-key', error: 'Google Maps API 키가 설정되지 않았어요.' };
+
+  const cache = readCache(GOOGLE_DETAIL_CACHE_KEY);
+  const ck = `${MAPS_CONFIG.language || 'ko'}|${id}`;
+  if (cache[ck] && cache[ck].details) {
+    return { ok: true, details: cache[ck].details, cached: true };
+  }
+
+  const req = buildPlaceDetailsRequest(id, { apiKey: key, language });
+  const doFetch = fetchImpl || (typeof fetch === 'function' ? fetch : null);
+  if (!doFetch) return { ok: false, code: 'no-fetch', error: '이 환경에서는 네트워크 검색을 사용할 수 없어요.' };
+  try {
+    const res = await doFetch(req.url, { method: req.method, headers: req.headers });
+    if (!res.ok) {
+      let data = null;
+      try { data = await res.json(); } catch (e) { data = null; }
+      return { ok: false, status: res.status, error: friendlyPlacesError(res.status, data) };
+    }
+    const data = await res.json();
+    const details = parsePlaceDetailsResponse(data);
+    const c = readCache(GOOGLE_DETAIL_CACHE_KEY);
+    c[ck] = { details, at: new Date().toISOString() };
+    writeCache(GOOGLE_DETAIL_CACHE_KEY, c);
+    return { ok: true, details, cached: false };
+  } catch (e) {
+    return { ok: false, code: 'network-error', error: `Google 장소 상세 실패: ${e && e.message ? e.message : e}` };
+  }
+}
+
+// ---------- 3) Google Maps 지도 컨트롤러 (번호 핀 · 동선 · InfoWindow) ----------
+
+let gmap = null;
+let gmapMountedEl = null;
+let gmapMarkers = [];
+let gmapPolylines = [];
+let gmapInfoWindow = null;
+let gmapPreviewMarker = null;
+let gmapCallbacks = {};
+
+function getMapsApi() {
+  if (typeof window === 'undefined' || !window.google) return null;
+  return libraryState.maps && libraryState.maps.Map ? libraryState.maps : window.google.maps;
+}
+
+function getAdvancedMarkerCtor() {
+  if (typeof window === 'undefined' || !window.google) return null;
+  if (libraryState.marker && typeof libraryState.marker.AdvancedMarkerElement === 'function') {
+    return libraryState.marker.AdvancedMarkerElement;
+  }
+  if (window.google.maps && window.google.maps.marker && typeof window.google.maps.marker.AdvancedMarkerElement === 'function') {
+    return window.google.maps.marker.AdvancedMarkerElement;
+  }
+  return null;
+}
+
+/** Google 지도 핀 DOM (번호·카테고리 색 유지 — Leaflet .tp-pin 스타일 재사용) */
+export function buildGooglePinContent(marker = {}) {
+  if (typeof document === 'undefined') return null;
+  const el = document.createElement('div');
+  el.className = `tp-pin tp-gmap-pin${marker.selected ? ' is-selected' : ''}${marker.small ? ' is-small' : ''}${marker.preview ? ' is-preview' : ''}`;
+  el.style.background = marker.color || '#64748B';
+  el.textContent = String(marker.label == null ? '' : marker.label);
+  if (marker.title) el.title = String(marker.title);
+  return el;
+}
+
+/** 핀 클릭 InfoWindow 내용: 한국어 이름, 메모, 「상세 보기」, 「구글 지도 열기」 */
+export function buildInfoWindowHtml(marker = {}) {
+  const name = marker.name || marker.title || '장소';
+  const mapUrl = /^https?:\/\//i.test(String(marker.googleMapsURI || ''))
+    ? String(marker.googleMapsURI)
+    : googleMapsSearchUrl(marker.lat, marker.lng, name);
+  const metaBits = [];
+  if (marker.timeText) metaBits.push(String(marker.timeText));
+  if (marker.rating != null && Number.isFinite(Number(marker.rating))) {
+    const count = marker.userRatingCount != null ? ` (${Number(marker.userRatingCount).toLocaleString('ko-KR')})` : '';
+    metaBits.push(`★ ${Number(marker.rating).toFixed(1)}${count}`);
+  }
+  const memo = marker.memo ? `<div class="giw-memo">${esc(marker.memo)}</div>` : '';
+  return `<div class="gmap-iw">
+    <div class="giw-title">${esc(name)}</div>
+    ${metaBits.length ? `<div class="giw-meta">${esc(metaBits.join(' · '))}</div>` : ''}
+    ${memo}
+    <div class="giw-actions">
+      ${marker.stopId ? `<button class="btn btn-sm btn-primary" data-action="gmap-info-detail" data-id="${esc(marker.stopId)}">상세 보기</button>` : ''}
+      <a class="btn btn-sm" href="${esc(mapUrl)}" target="_blank" rel="noopener">구글 지도 열기</a>
+    </div>
+  </div>`;
+}
+
+export function isGoogleMapMountedOn(el) {
+  return !!gmap && gmapMountedEl === el;
+}
+
+export function destroyGoogleMap() {
+  for (const mk of gmapMarkers) removeMarker(mk);
+  for (const ln of gmapPolylines) {
+    try { if (typeof ln.setMap === 'function') ln.setMap(null); } catch (e) { /* ignore */ }
+  }
+  if (gmapPreviewMarker) removeMarker(gmapPreviewMarker);
+  if (gmapInfoWindow && typeof gmapInfoWindow.close === 'function') {
+    try { gmapInfoWindow.close(); } catch (e) { /* ignore */ }
+  }
+  gmap = null; gmapMountedEl = null; gmapMarkers = []; gmapPolylines = [];
+  gmapInfoWindow = null; gmapPreviewMarker = null; gmapCallbacks = {};
+}
+
+function removeMarker(mk) {
+  if (!mk) return;
+  try {
+    if (typeof mk.setMap === 'function') mk.setMap(null);
+    else mk.map = null;
+  } catch (e) { /* ignore */ }
+}
+
+function readLatLng(pos) {
+  if (!pos) return null;
+  const lat = typeof pos.lat === 'function' ? pos.lat() : Number(pos.lat);
+  const lng = typeof pos.lng === 'function' ? pos.lng() : Number(pos.lng);
+  if (!Number.isFinite(lat) || !Number.isFinite(lng)) return null;
+  return { lat, lng };
+}
+
+function makeMarker(m, { draggable = false, preview = false, onClick = null } = {}) {
+  const mapsApi = getMapsApi();
+  if (!mapsApi) return null;
+  const AdvancedMarker = getAdvancedMarkerCtor();
+  const position = { lat: m.lat, lng: m.lng };
+  const title = m.title || '';
+  let mk = null;
+  let el = null;
+
+  if (AdvancedMarker) {
+    el = buildGooglePinContent({ ...m, preview });
+    mk = new AdvancedMarker({
+      map: gmap,
+      position,
+      content: el,
+      title,
+      gmpDraggable: !!draggable,
+    });
+  } else if (typeof window.google.maps.Marker === 'function') {
+    const Marker = window.google.maps.Marker;
+    const opts = {
+      map: gmap,
+      position,
+      title,
+      draggable: !!draggable,
+      icon: {
+        path: window.google.maps.SymbolPath ? window.google.maps.SymbolPath.CIRCLE : 0,
+        fillColor: m.color || '#64748B',
+        fillOpacity: 1,
+        strokeColor: '#ffffff',
+        strokeWeight: 2,
+        scale: m.small ? 11 : 14,
+      },
+      label: {
+        text: String(m.label == null ? '' : m.label),
+        color: '#ffffff',
+        fontSize: '12px',
+        fontWeight: '700',
+      },
+    };
+    if (m.selected) opts.zIndex = 20;
+    mk = new Marker(opts);
+  }
+  if (!mk) return null;
+
+  if (onClick) {
+    // AdvancedMarkerElement 는 gmp-click, legacy Marker 는 click — API 변형에 모두 대응하고 중복 호출만 막는다
+    let lastFire = 0;
+    const fire = () => {
+      const now = Date.now();
+      if (now - lastFire < 200) return;
+      lastFire = now;
+      onClick(mk);
+    };
+    if (typeof mk.addListener === 'function') {
+      mk.addListener('click', fire);
+      mk.addListener('gmp-click', fire);
+    }
+    if (el && typeof el.addEventListener === 'function') el.addEventListener('click', fire);
+    else if (typeof mk.addEventListener === 'function') {
+      mk.addEventListener('gmp-click', fire);
+      mk.addEventListener('click', fire);
+    }
+  }
+  return mk;
+}
+
+function attachDragEnd(mk, handler) {
+  if (!mk) return;
+  if (typeof mk.addListener === 'function') {
+    mk.addListener('dragend', handler);
+    mk.addListener('gmp-dragend', handler); // AdvancedMarkerElement 이벤트 이름
+  } else if (typeof mk.addEventListener === 'function') {
+    mk.addEventListener('gmp-dragend', handler);
+    mk.addEventListener('dragend', handler);
+  }
+}
+
+export function mountGoogleMap(el, cbs = {}) {
+  if (!isGoogleMapsReady()) return false;
+  const mapsApi = getMapsApi();
+  const MapCtor = mapsApi && mapsApi.Map;
+  if (typeof MapCtor !== 'function') return false;
+  destroyGoogleMap();
+  gmapCallbacks = cbs || {};
+  const options = {
+    center: { lat: -8.55, lng: 115.3 },
+    zoom: 9,
+    mapTypeControl: false,
+    streetViewControl: false,
+    fullscreenControl: false,
+    clickableIcons: false,
+  };
+  // AdvancedMarkerElement 는 mapId 가 필요하다 (설정값이 없으면 Google 공식 데모 ID)
+  options.mapId = MAPS_CONFIG.mapId || DEMO_MAP_ID;
+
+  try {
+    gmap = new MapCtor(el, options);
+  } catch (e) {
+    gmap = null; gmapMountedEl = null;
+    return false;
+  }
+  if (!gmap) { gmapMountedEl = null; return false; }
+  const InfoWindowCtor = mapsApi.InfoWindow || (window.google.maps && window.google.maps.InfoWindow);
+  gmapInfoWindow = typeof InfoWindowCtor === 'function' ? new InfoWindowCtor() : null;
+
+  if (typeof gmap.addListener === 'function') {
+    gmap.addListener('click', (e) => {
+      const p = readLatLng(e && e.latLng);
+      if (!p) return;
+      if (typeof gmapCallbacks.onMapClick === 'function') {
+        gmapCallbacks.onMapClick({ lat: Number(p.lat.toFixed(6)), lng: Number(p.lng.toFixed(6)) });
+      }
+    });
+  }
+  gmapMountedEl = el;
+  return true;
+}
+
+export function getGoogleMapInstance() {
+  return gmap;
+}
+
+export function getGoogleMapMarkerCount() {
+  return gmapMarkers.length;
+}
+
+function openGoogleInfoWindow(marker, anchor) {
+  if (!gmapInfoWindow || !gmap) return;
+  gmapInfoWindow.setContent(buildInfoWindowHtml(marker));
+  if (typeof gmapInfoWindow.open === 'function') {
+    try { gmapInfoWindow.open({ map: gmap, anchor }); } catch (e) {
+      try { gmapInfoWindow.open(gmap, anchor); } catch (err) { /* ignore */ }
+    }
+  }
+}
+
+/**
+ * Google 지도에 번호 핀·순서 Polyline·임시 핀을 그린다. 데이터 모양은 Leaflet(map.js)과 동일.
+ * markers: [{ stopId, lat, lng, label, color, title, name, timeText, memo, googleMapsURI, rating, userRatingCount, selected, small }]
+ * lines:   [{ points:[[lat,lng],...], solid, color }]
+ */
+export function renderGoogleMapItems({ markers = [], lines = [], previewPin = null, fit = true } = {}) {
+  if (!gmap || !isGoogleMapsReady()) return;
+  const mapsApi = getMapsApi();
+  if (!mapsApi) return;
+
+  for (const mk of gmapMarkers) removeMarker(mk);
+  for (const ln of gmapPolylines) { try { if (typeof ln.setMap === 'function') ln.setMap(null); } catch (e) { /* ignore */ } }
+  if (gmapPreviewMarker) { removeMarker(gmapPreviewMarker); gmapPreviewMarker = null; }
+  if (gmapInfoWindow && typeof gmapInfoWindow.close === 'function') { try { gmapInfoWindow.close(); } catch (e) { /* ignore */ } }
+  gmapMarkers = [];
+  gmapPolylines = [];
+
+  const bounds = [];
+
+  // 순서 동선(Polyline) — 실선 = OSRM 도로 경로, 점선 = 직선 연결
+  for (const ln of lines) {
+    if (!ln.points || ln.points.length < 2) continue;
+    const path = ln.points.map(([lat, lng]) => ({ lat: Number(lat), lng: Number(lng) }));
+    const opts = {
+      map: gmap,
+      path,
+      geodesic: true,
+      strokeColor: ln.color || '#64748B',
+      strokeOpacity: ln.solid ? 0.85 : 0.75,
+      strokeWeight: ln.solid ? 4 : 2,
+    };
+    if (!ln.solid) {
+      // Google Maps 점선 패턴
+      opts.strokeOpacity = 0;
+      opts.icons = [{
+        icon: { path: 'M 0,-1 0,1', strokeOpacity: 0.8, strokeColor: ln.color || '#64748B', scale: 3 },
+        offset: '0',
+        repeat: '14px',
+      }];
+    }
+    const PolylineCtor = mapsApi.Polyline || (window.google.maps && window.google.maps.Polyline);
+    if (typeof PolylineCtor === 'function') {
+      try { gmapPolylines.push(new PolylineCtor(opts)); } catch (e) { /* ignore */ }
+    }
+  }
+
+  // 번호 핀 (카테고리 색·순서 번호 유지)
+  for (const m of markers) {
+    let mk = null;
+    mk = makeMarker(m, {
+      onClick: () => {
+        if (m.stopId && typeof gmapCallbacks.onMarkerSelect === 'function') gmapCallbacks.onMarkerSelect(m.stopId);
+        openGoogleInfoWindow(m, mk);
+      },
+    });
+    if (mk) {
+      gmapMarkers.push(mk);
+      bounds.push({ lat: m.lat, lng: m.lng });
+    }
+  }
+
+  // 임시 핀 (드래그 가능)
+  if (previewPin && Number.isFinite(previewPin.lat) && Number.isFinite(previewPin.lng)) {
+    const pm = makeMarker(
+      { lat: previewPin.lat, lng: previewPin.lng, label: previewPin.label || '?', color: '#F59E0B', title: previewPin.title || '임시 핀 — 확인 후 추가하세요' },
+      {
+        draggable: true,
+        preview: true,
+        onClick: () => {},
+      },
+    );
+    if (pm) {
+      gmapPreviewMarker = pm;
+      attachDragEnd(pm, () => {
+        const p = readLatLng(pm.position) || (typeof pm.getPosition === 'function' ? readLatLng(pm.getPosition()) : null);
+        if (p && typeof gmapCallbacks.onPreviewDrag === 'function') {
+          gmapCallbacks.onPreviewDrag({ lat: Number(p.lat.toFixed(6)), lng: Number(p.lng.toFixed(6)) });
+        }
+      });
+      if (fit) bounds.push({ lat: previewPin.lat, lng: previewPin.lng });
+      else if (typeof gmap.panTo === 'function') gmap.panTo({ lat: previewPin.lat, lng: previewPin.lng });
+    }
+  }
+
+  if (fit && bounds.length) {
+    if (bounds.length === 1) {
+      if (typeof gmap.setCenter === 'function') gmap.setCenter(bounds[0]);
+      if (typeof gmap.setZoom === 'function') gmap.setZoom(16);
+    } else {
+      const LatLngBounds = window.google.maps.LatLngBounds;
+      if (typeof LatLngBounds === 'function' && typeof gmap.fitBounds === 'function') {
+        const b = new LatLngBounds();
+        for (const p of bounds) b.extend(p);
+        gmap.fitBounds(b, { top: 36, right: 36, bottom: 36, left: 36 });
+        // fitBounds 뒤 최대 확대를 Leaflet 과 맞춘다(maxZoom 16)
+        try {
+          if (window.google.maps.event && typeof window.google.maps.event.addListenerOnce === 'function') {
+            window.google.maps.event.addListenerOnce(gmap, 'idle', () => {
+              if (gmap && typeof gmap.getZoom === 'function' && gmap.getZoom() > 16 && typeof gmap.setZoom === 'function') gmap.setZoom(16);
+            });
+          }
+        } catch (e) { /* ignore */ }
+      } else if (typeof gmap.fitBounds === 'function') {
+        gmap.fitBounds(bounds, { padding: 36 });
+      }
+    }
+  }
+  if (typeof gmap.panTo === 'function' && fit && bounds.length === 0) { /* 장소 없음 — 초기 중심 유지 */ }
+
+  // 컨테이너 크기 변경(탭 전환·모바일 펼침·재잠금 후 복귀)에 지도 크기 재계산
+  setTimeout(() => {
+    try {
+      if (gmap && window.google && window.google.maps && window.google.maps.event
+        && typeof window.google.maps.event.trigger === 'function') {
+        window.google.maps.event.trigger(gmap, 'resize');
+      }
+    } catch (e) { /* ignore */ }
+  }, 60);
+}
+
+/** InfoWindow 안의 「상세 보기」 버튼을 눌렀을 때 지도 쪽에서 닫기(테스트·편의용) */
+export function closeGoogleInfoWindow() {
+  if (gmapInfoWindow && typeof gmapInfoWindow.close === 'function') {
+    try { gmapInfoWindow.close(); } catch (e) { /* ignore */ }
+  }
+}
+
+/** 테스트용: 가짜 google 객체를 주입해 지도 마운트/렌더를 검증할 때 사용 */
+export function __setGoogleForTest(googleObj) {
+  if (typeof window === 'undefined') return;
+  window.google = googleObj;
+}

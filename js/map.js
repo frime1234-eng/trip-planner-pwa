@@ -375,6 +375,11 @@ export function buildDayMapData(store, dayId, variantId, itinerary, selectedStop
     markers.push({
       stopId: s.id, lat: s.lat, lng: s.lng, label: r.number, color: cat.color,
       title: `${r.number}. ${s.title}${s.startTime ? ` · ${s.startTime}` : ''}`, selected: s.id === selectedStopId,
+      // Google Maps InfoWindow(한국어 이름·메모·상세 보기·구글 지도 열기)용 — Leaflet 에서는 무시됨
+      name: s.title, timeText: s.startTime || '', memo: s.memo || '',
+      googleMapsURI: s.googleMapsURI || '',
+      rating: s.googleRating != null ? Number(s.googleRating) : null,
+      userRatingCount: s.googleRatingCount != null ? Number(s.googleRatingCount) : null,
     });
     if (i > 0) {
       const prev = rows[i - 1];
@@ -423,6 +428,10 @@ export function buildAllDaysMapData(store, { selectedDayId = null, selectedStopI
         stopId: s.id, lat: s.lat, lng: s.lng, label: `${day.dayNum}·${n}`, color: cat.color, small: true,
         title: `Day ${day.dayNum} · ${s.title}${s.startTime ? ` · ${s.startTime}` : ''}`,
         selected: s.id === selectedStopId || (selectedDayId && day.id === selectedDayId && !selectedStopId && false),
+        name: s.title, timeText: s.startTime || '', memo: s.memo || '',
+        googleMapsURI: s.googleMapsURI || '',
+        rating: s.googleRating != null ? Number(s.googleRating) : null,
+        userRatingCount: s.googleRatingCount != null ? Number(s.googleRatingCount) : null,
       });
       if (prev && Number.isFinite(prev.lat) && Number.isFinite(prev.lng)) {
         const leg = store.getLeg(prev.id, s.id);

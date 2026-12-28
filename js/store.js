@@ -51,6 +51,15 @@ export function defaultStopFields() {
     bookingStatus: '미예약',
     aiHighlights: '',
     hoursNote: '',
+    // Google Maps / Places API (New) 상세 — 사용자가 「상세 보기」/「일정에 추가」를 눌렀을 때만 채워진다
+    googlePlaceId: '',
+    googleMapsURI: '',
+    phone: '',
+    openingHours: '',
+    websiteUri: '',
+    googleRating: null,
+    googleRatingCount: null,
+    googlePhotoName: '',
     planB: { title: '', lat: null, lng: null, memo: '' },
   };
 }
@@ -1137,6 +1146,15 @@ export class TripStore {
           planB: { title: s.planB?.title || '', lat: s.planB?.lat ?? null, lng: s.planB?.lng ?? null, memo: includeMemos ? (s.planB?.memo || '') : '' },
         };
         if (s.duplicateFlag) out.duplicateFlag = s.duplicateFlag;
+        // Google Places 상세(선택) — 값이 있을 때만 내보낸다(기존 내보내기 모양 유지)
+        if (s.googleMapsURI) out.googleMapsURI = s.googleMapsURI;
+        if (s.googlePlaceId) out.googlePlaceId = s.googlePlaceId;
+        if (s.phone) out.phone = s.phone;
+        if (s.openingHours) out.openingHours = s.openingHours;
+        if (s.websiteUri) out.websiteUri = s.websiteUri;
+        if (s.googleRating != null) out.googleRating = s.googleRating;
+        if (s.googleRatingCount != null) out.googleRatingCount = s.googleRatingCount;
+        if (s.googlePhotoName) out.googlePhotoName = s.googlePhotoName;
         if (includeMemos) out.memo = s.memo || '';
         if (includeSensitive) out.bookingRef = s.bookingRef || '';
         if (includePhotos) out.photoIds = s.photoIds || [];
