@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="theme-color" content="#0f766e">
+  <meta name="theme-color" content="#070b17">
   <meta name="description" content="대위의 공유 여행 플래너 — 일정·지도·가계부·AI JSON 패치 (Phase 1 MVP)">
   <meta name="mobile-web-app-capable" content="yes">
   <meta name="apple-mobile-web-app-capable" content="yes">
@@ -13,6 +13,17 @@
   <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
   <link rel="apple-touch-icon" href="icon-192.png">
   <link rel="stylesheet" href="styles.css">
+  <!-- v1.9.0: 첫 페인트 전에 저장된 테마(다크 글래스 기본 / 클래식 라이트)를 html에 표시해 깜빡임을 줄인다.
+       저장 키: localStorage['trip_planner_theme_v1'] = 'glass' | 'classic' -->
+  <script>
+    (function () {
+      try {
+        var s = localStorage.getItem('trip_planner_theme_v1');
+        if (s === 'classic') { document.documentElement.dataset.skin = 'classic'; document.documentElement.dataset.theme = 'light'; }
+        else { document.documentElement.dataset.skin = 'glass'; }
+      } catch (e) { document.documentElement.dataset.skin = 'glass'; }
+    })();
+  </script>
 </head>
 <body>
   <!-- 첫 화면: 비밀번호 게이트. 잠금 해제 전에는 #app 을 렌더·노출하지 않는다.

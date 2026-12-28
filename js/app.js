@@ -32,6 +32,15 @@ import {
 } from './rates.js';
 import { isUnlocked, markUnlocked, clearUnlocked } from './auth.js';
 import { createGate } from './gate.js';
+// v1.9.0: 듀얼 테마(다크 글래스 ↔ 클래식 라이트) · 오늘 대시보드 도우미
+import {
+  loadSkin, saveSkin, toggleSkin, skinLabel, skinIcon, skinThemeColor, resolveRootTheme,
+  SKIN_GLASS, SKIN_CLASSIC, THEME_KEY,
+} from './theme.js';
+import {
+  computeProgress, buildProgressRing, travelTotals, buildBudgetSummary, buildDonutSvg,
+  buildChecklistProgress, rankCandidates, buildBookingSummary, extractFlights, buildRoutePreviewSvg,
+} from './dashboard.js';
 
 const UI_KEY = 'trip_app_ui_v1';
 const store = new TripStore();
@@ -59,6 +68,7 @@ const ui = {
   mapVersion: 0,
   me: 'm1',
   theme: 'auto',
+  skin: loadSkin(), // v1.9.0: 'glass'(다크 글래스 · 기본) | 'classic'(클래식 라이트)
   pinMode: false,
   previewPin: null,
   search: {
@@ -140,8 +150,29 @@ function loadUI() {
 
 function applyTheme() {
   const root = document.documentElement;
-  if (ui.theme === 'auto') delete root.dataset.theme;
-  else root.dataset.theme = ui.theme;
+  const rt = resolveRootTheme(ui.skin, ui.theme);
+  root.dataset.skin = rt.skin;
+  if (rt.theme === undefined) delete root.dataset.theme;
+  else root.dataset.theme = rt.theme;
+  const meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute('content', skinThemeColor(rt.skin));
+  if (document.body && document.body.classList) document.body.classList.toggle('is-skin-classic', rt.skin === SKIN_CLASSIC);
+  // Google 지도(다크 글래스에서만 어두운 스타일 · 클래식 라이트는 기본 밝은 스타일)
+  try {
+    GMapApi.setGoogleMapDarkMode(rt.skin === SKIN_GLASS);
+    GMapApi.applyGoogleMapTheme();
+  } catch (e) { /* 지도 엔진 미로드 무시 */ }
+}
+
+/** v1.9.0: 테마 전환 — localStorage['trip_planner_theme_v1'] 저장 후 즉시 반영 */
+function setSkin(skin, { silent = false } = {}) {
+  ui.skin = saveSkin(skin);
+  applyTheme();
+  saveUI();
+  if (!silent) {
+    toast(ui.skin === SKIN_GLASS ? '다크 글래스 테마로 전환했어요.' : '클래식 라이트 테마로 전환했어요. 이 기기에 유지됩니다.', 'ok', 2200);
+  }
+  return ui.skin;
 }
 
 function isOnline() {
@@ -441,6 +472,7 @@ function renderTopbar() {
   const trip = store.getTrip();
   const members = activeMembers();
   const themeIcon = ui.theme === 'auto' ? '🌓' : ui.theme === 'dark' ? '🌙' : '☀️';
+  const glassOn = ui.skin === SKIN_GLASS;
   el.innerHTML = `
     <div class="brand"><span class="brand-mark">🧭</span><span class="brand-name">대위의 공유 여행 플래너</span></div>
     <button class="trip-title-btn trip-chip" data-action="open-trips" title="여행 목록 — 전환 · 새 여행 · 복제 · 이름 수정 · 삭제">✈️ ${esc(trip.title || '여행')} ▾</button>
@@ -455,7 +487,8 @@ function renderTopbar() {
         ${members.map((m) => `<option value="${esc(m.personId)}"${m.personId === ui.me ? ' selected' : ''}>${esc(m.label)}</option>`).join('')}
       </select>
       <button class="icon-btn" data-action="undo" ${store.canUndo() ? '' : 'disabled'} title="${store.canUndo() ? `되돌리기: ${esc(store.undoLabel())}` : '되돌릴 변경 없음'}">↶ ${store.undoDepth()}</button>
-      <button class="icon-btn" data-action="cycle-theme" title="테마: 자동/라이트/다크">${themeIcon}</button>
+      <button class="icon-btn skin-toggle${glassOn ? ' is-active' : ''}" data-action="toggle-skin" aria-pressed="${glassOn}" title="화면 테마: ${skinLabel(ui.skin)} — 누르면 ${glassOn ? '클래식 라이트' : '다크 글래스'}(으)로 전환" aria-label="화면 테마 전환 (다크 글래스 ↔ 클래식 라이트)">${skinIcon(ui.skin)}<span class="skin-toggle-label">${skinLabel(ui.skin)}</span></button>
+      <button class="icon-btn legacy-theme-btn" data-action="cycle-theme" title="테마: 자동/라이트/다크 (호환)">${themeIcon}</button>
     </div>`;
 }
 
@@ -502,15 +535,14 @@ function weatherFetchOnce(coord) {
     .finally(() => weatherPending.delete(key));
 }
 
-/** 그날 첫 유효 좌표 장소 기준 날씨 정보(동기) + 필요하면 백그라운드 조회 */
-function dayWeatherInfo(day, stops) {
-  const coord = firstValidCoordStop(stops);
-  if (!coord) return { state: 'no-coord', line: '이 날은 좌표가 있는 장소가 없어 날씨를 표시할 수 없어요.' };
-  weatherFetchOnce(coord);
-  const res = WeatherApi.lookupForecastSync({ lat: coord.lat, lng: coord.lng, date: day.date });
+/** 좌표가 있는 특정 장소 기준 날씨 정보(동기) + 필요하면 백그라운드 조회 */
+function weatherInfoForStop(day, stop) {
+  if (!stop || !isValidLat(stop.lat) || !isValidLng(stop.lng)) return { state: 'no-coord', line: '이 날은 좌표가 있는 장소가 없어 날씨를 표시할 수 없어요.' };
+  weatherFetchOnce(stop);
+  const res = WeatherApi.lookupForecastSync({ lat: stop.lat, lng: stop.lng, date: day.date });
   if (res.status === 'ok') {
     const d = WeatherApi.describeForecast(res.forecast);
-    return { state: 'ok', icon: d.icon, label: d.label, line: d.line, rain: d.rain, coordTitle: coord.title, fetchedAt: res.fetchedAt };
+    return { state: 'ok', icon: d.icon, label: d.label, line: d.line, rain: d.rain, coordTitle: stop.title, fetchedAt: res.fetchedAt };
   }
   if (res.status === 'out-of-range') {
     return {
@@ -523,20 +555,29 @@ function dayWeatherInfo(day, stops) {
   return { state: 'loading', line: '날씨 불러오는 중…' };
 }
 
+/** 그날 첫 유효 좌표 장소 기준 날씨 정보(동기) + 필요하면 백그라운드 조회 */
+function dayWeatherInfo(day, stops) {
+  const coord = firstValidCoordStop(stops);
+  if (!coord) return { state: 'no-coord', line: '이 날은 좌표가 있는 장소가 없어 날씨를 표시할 수 없어요.' };
+  return weatherInfoForStop(day, coord);
+}
+
+/** v1.9.0: 오늘 대시보드 4-타일 카드 안의 날씨 타일 (기존 .weather-card 클래스 유지) */
 function renderTodayWeatherCard(m) {
   const stops = adoptedContext(m.day).stops;
   const info = dayWeatherInfo(m.day, stops);
   const kicker = (m.phase === 'during' && !m.isPreview) ? '오늘 날씨' : '여행일 날씨';
   const head = `${kicker} · Day ${m.day.dayNum} ${formatDateKo(m.day.date)}`;
   if (info.state === 'ok') {
-    return `<div class="panel weather-card" data-weather-state="ok">
+    return `<div class="glass-tile weather-card" data-weather-state="ok">
       <div class="wc-head"><span class="wc-kicker">${esc(head)}</span>${info.rain ? '<span class="pill pill-warn">🌧 비 가능 — 플랜 B 확인</span>' : ''}</div>
-      <div class="wc-main"><span class="wc-icon">${esc(info.icon)}</span> <strong>${esc(info.label)}</strong> <span class="wc-line">${esc(info.line)}</span></div>
+      <div class="wc-main"><span class="wc-icon">${esc(info.icon)}</span> <strong>${esc(info.label)}</strong></div>
+      <div class="wc-line">${esc(info.line)}</div>
       <div class="hint mt-4">${esc(WeatherApi.WEATHER_ATTRIBUTION)} · 참고용, 방문 전 재확인</div>
     </div>`;
   }
   const extra = info.state === 'out-of-range' ? '<div class="hint mt-4">Open-Meteo 예보는 최대 16일이라 날짜가 가까워지면 자동으로 표시됩니다.</div>' : '';
-  return `<div class="panel weather-card" data-weather-state="${esc(info.state)}">
+  return `<div class="glass-tile weather-card" data-weather-state="${esc(info.state)}">
     <div class="wc-head"><span class="wc-kicker">${esc(head)}</span></div>
     <div class="wc-main"><span class="wc-line">🌦 ${esc(info.line)}</span></div>
     ${extra}
@@ -548,8 +589,6 @@ function renderTodayWeatherCard(m) {
 function renderTodayView() {
   const m = computeTodayModel();
   const trip = m.trip;
-  const localAbbr = TZ_ABBR[trip.localTz] || trip.localTz;
-  const homeAbbr = TZ_ABBR[trip.homeTz] || trip.homeTz;
   const ready = offlineReadiness();
 
   let ddayLine = '';
@@ -558,21 +597,7 @@ function renderTodayView() {
   else ddayLine = `<div class="dday-badge">${m.isPreview ? '여행 기간이지만 이 날짜의 일차가 없어요' : `여행 중 · ${esc(formatDateKo(m.day?.date || m.local.date))}`}</div>`;
 
   const parts = [];
-  parts.push('<div class="today-wrap">');
-  parts.push(`
-    <div class="clock-card">
-      <div class="clock-main">
-        <div class="clock-label">현지 시각 · ${esc(localAbbr)} (${esc(trip.localTz)})</div>
-        <div class="clock-time">${esc(m.local.time)}</div>
-        <div class="clock-date">${esc(formatDateKo(m.local.date))} · ${esc(trip.title)}</div>
-        ${ddayLine}
-      </div>
-      <div class="clock-side">
-        <div class="cs-label">한국 시각 ${esc(homeAbbr)}</div>
-        <div class="cs-time">${esc(m.home.time)}</div>
-        <div class="cs-label">${esc(m.home.date)} ${weekdayKo(m.home.date)}요일</div>
-      </div>
-    </div>`);
+  parts.push('<div class="today-wrap dash">');
 
   if (trip.endDateStatus || trip.returnDateStatus) {
     parts.push(`<div class="notice notice-warn mb-12">🗓 귀국일 미확인: ${esc(trip.endDateStatus || trip.returnDateStatus)} · ${esc(trip.returnDateStatus || '')}</div>`);
@@ -583,152 +608,31 @@ function renderTodayView() {
     return parts.join('');
   }
 
-  // v1.6.0: 오늘(또는 여행 D-day 가까운 날)의 현지 날씨
-  parts.push(renderTodayWeatherCard(m));
+  const live = m.phase === 'during' && !m.isPreview && !m.nextIsTomorrow;
+  const progress = computeProgress(m.rows, { nowMin: m.local.minutes, live });
+  const travel = travelTotals(m.rows);
+  const stopsForWeather = adoptedContext(m.day).stops;
+  const wInfo = dayWeatherInfo(m.day, stopsForWeather);
 
-  const nr = m.nextRow;
-  if (nr) {
-    const s = nr.stop;
-    const cat = CATS[s.cat] || CATS.etc;
-    const startP = nr.plannedStartMin != null ? formatTimeWithDay(nr.plannedStartMin) : null;
-    const arriveP = nr.arriveMin != null ? formatTimeWithDay(nr.arriveMin) : null;
-    const kicker = m.inProgress ? '지금 진행 중' : m.nextIsTomorrow ? '내일 다음 장소' : m.isPreview ? '여행 전 미리보기 · 첫 장소' : '다음 장소';
-    const timeLine = [
-      startP ? `시작 ${startP.text}${startP.suffix ? ` ${startP.suffix}` : ''}` : '시작 시각 미정',
-      s.fixed ? '고정 예약' : '유동',
-      `체류 ${formatDuration(s.durationMin)}`,
-      arriveP ? `종료 예상 ${arriveP.text}${arriveP.suffix ? ` ${arriveP.suffix}` : ''}` : (nr.index > 0 && nr.startMin != null ? '종료 예상 미확인' : ''),
-    ].filter(Boolean).join(' · ');
+  // v1.9.0 다크 글래스 대시보드 — 데스크톱 3열 그리드 / 모바일 1열 카드
+  parts.push('<div class="dash-grid">');
+  parts.push('<div class="dash-col dash-col-left">');
+  parts.push(renderJourneyCard(m, progress, travel, wInfo, ddayLine));
+  parts.push(renderTodayNextCard(m));
+  parts.push(renderDashScheduleCard(m, progress, live));
+  parts.push('</div>');
 
-    let departVal = '미확인';
-    let departSub = '';
-    let departCls = '';
-    if (m.depart && !m.depart.unknown && m.depart.departMin != null) {
-      const dp = formatTimeWithDay(m.depart.departMin);
-      departVal = `${dp.text}${dp.suffix ? ` ${dp.suffix}` : ''}`;
-      if (m.depart.firstStop) departSub = `첫 장소 시작 시각 (${localAbbr})`;
-      else departSub = `이동 ${formatDuration(nr.travelMin)} + 여유 ${formatDuration(nr.bufferBefore != null ? nr.bufferBefore : (nr.stop.bufferMin || 0))} 기준`;
-      departCls = dp.dayOffset > 0 ? 'is-warn' : '';
-    } else if (m.depart && m.depart.unknownTravel) {
-      departSub = '이동시간 미확인 — 일정 화면에서 직접 입력하세요';
-      departCls = 'is-warn';
-    } else if (nr.index === 0 && nr.plannedStartMin == null) {
-      departSub = '시작 시각이 입력되지 않았어요';
-      departCls = 'is-warn';
-    }
+  parts.push('<div class="dash-col dash-col-center">');
+  if (m.rows.length) parts.push(renderDashRouteCard(m, travel));
+  parts.push(renderDashTiles(m, wInfo));
+  parts.push(`<div class="dash-subgrid">${renderDashChecklistCard()}${renderDashCandidatesCard()}</div>`);
+  parts.push('</div>');
 
-    let slackVal = '없음';
-    let slackSub = '';
-    let slackCls = '';
-    let slackBanner = '<div class="slack-banner slack-muted">오늘 남은 고정 예약이 없거나, 다음 고정 예약이 없습니다.</div>';
-    if (m.slack) {
-      const t = m.slack.target;
-      const tName = `${t.number}. ${t.stop.title}`;
-      // v1.8.1-local: null·undefined·NaN → '여유 null분'이 찍히던 버그 수정(값이 없으면 숫자 없이 '미확인')
-      const slackMin = finiteSlackMinutes(m.slack.slack);
-      if (m.slack.type === 'delay') {
-        const lateMin = slackMin == null ? 0 : slackMin;
-        slackVal = `${formatDuration(lateMin)} 지연`;
-        slackSub = `다음 고정: ${tName} (${formatTime(t.plannedStartMin)})`;
-        slackCls = 'is-danger';
-        slackBanner = `<div class="slack-banner slack-danger">⚠ 다음 고정 예약 <strong>${esc(tName)} ${esc(formatTime(t.plannedStartMin))}</strong>까지 <strong>${esc(formatDuration(lateMin))} 지연</strong> 경고 — 일정 화면에서 시각을 조정하세요.</div>`;
-      } else if (m.slack.type === 'tight') {
-        slackVal = `여유 ${slackMin == null ? 0 : slackMin}분`;
-        slackSub = `다음 고정: ${tName} (${formatTime(t.plannedStartMin)})`;
-        slackCls = 'is-warn';
-        slackBanner = `<div class="slack-banner slack-warn">⏳ 다음 고정 예약 <strong>${esc(tName)}</strong>까지 여유가 <strong>${slackMin == null ? 0 : slackMin}분</strong>뿐이에요.</div>`;
-      } else if (m.slack.type === 'unknown' || slackMin == null) {
-        slackVal = '미확인';
-        slackSub = `다음 고정: ${tName} (${formatTime(t.plannedStartMin)}) · ${m.slack.type === 'unknown' ? '이동시간 미확인' : '여행 시작 후 실시간 계산'}`;
-        slackCls = 'is-warn';
-        slackBanner = m.slack.type === 'unknown'
-          ? `<div class="slack-banner slack-warn">❔ 다음 고정 예약 <strong>${esc(tName)} ${esc(formatTime(t.plannedStartMin))}</strong>까지 여유를 계산하려면 이동시간을 입력해야 합니다.</div>`
-          : `<div class="slack-banner slack-warn">❔ 다음 고정 예약 <strong>${esc(tName)} ${esc(formatTime(t.plannedStartMin))}</strong>까지 여유는 여행 기간(현지 시각)에 실시간으로 계산됩니다.</div>`;
-      } else {
-        slackVal = `${formatDuration(slackMin)} 남음`;
-        slackSub = `다음 고정: ${tName} (${formatTime(t.plannedStartMin)})${m.slack.firstStopLive ? ' · 시작까지' : ' · 도착 예상 기준'}`;
-        slackCls = 'is-ok';
-        slackBanner = `<div class="slack-banner slack-ok">✅ 다음 고정 예약 <strong>${esc(tName)} ${esc(formatTime(t.plannedStartMin))}</strong>까지 여유 <strong>${esc(formatDuration(slackMin))}</strong>.</div>`;
-      }
-    }
-
-    const dirTo = { lat: Number.isFinite(s.lat) ? s.lat : null, lng: Number.isFinite(s.lng) ? s.lng : null, address: s.address, title: s.title };
-    const dirUrl = MapApi.googleMapsDirectionsUrl(dirTo, null, traversalModeForLeg(nr.leg));
-    const copyTextVal = s.address || (Number.isFinite(s.lat) && Number.isFinite(s.lng) ? `${s.lat}, ${s.lng}` : s.title);
-
-    parts.push(`
-      <div class="hero-next">
-        <div class="hn-kicker">${esc(kicker)} · Day ${m.day.dayNum} ${esc(formatDateKo(m.day.date))}${m.day.label ? ` · ${esc(m.day.label)}` : ''}</div>
-        <div class="hn-main">
-          <span class="num-badge num-badge-lg" style="background:${cat.color}">${nr.number}</span>
-          <div class="grow">
-            <div class="hn-title">${esc(s.title)}</div>
-            <div class="hn-meta">${esc(timeLine)}</div>
-            ${s.address ? `<div class="hn-address">📍 ${esc(s.address)}</div>` : ''}
-            ${s.aiHighlights ? `<div class="card-hl">✨ ${esc(s.aiHighlights)}</div>` : ''}
-            ${nr.conflict && (nr.conflict.type === 'delay' || nr.conflict.type === 'tight') ? `<div class="card-conflict conflict-${nr.conflict.type}">⚠ ${esc(nr.conflict.message)}</div>` : ''}
-          </div>
-        </div>
-        <div class="hn-grid">
-          <div class="hn-stat ${departCls}">
-            <div class="st-label">출발 시각 (depart-by)</div>
-            <div class="st-value">${esc(departVal)}</div>
-            <div class="st-sub">${esc(departSub)}</div>
-          </div>
-          <div class="hn-stat ${slackCls}">
-            <div class="st-label">다음 고정 예약까지 여유</div>
-            <div class="st-value">${esc(slackVal)}</div>
-            <div class="st-sub">${esc(slackSub)}</div>
-          </div>
-        </div>
-        ${slackBanner}
-        <div class="hn-actions">
-          <button class="btn btn-primary" data-action="copy-address" data-id="${s.id}" data-text="${esc(copyTextVal)}">📋 주소 복사</button>
-          <a class="btn btn-blue" href="${esc(dirUrl)}" target="_blank" rel="noopener">🧭 길찾기 (Google Maps)</a>
-          <button class="btn" data-action="open-stop" data-id="${s.id}">상세 보기</button>
-          <button class="btn btn-ghost" data-action="go-day" data-day="${m.day.id}">이 날 일정 보기 →</button>
-        </div>
-      </div>`);
-  } else {
-    parts.push(`
-      <div class="hero-next">
-        <div class="hn-kicker">다음 장소</div>
-        <div class="hn-title">${m.phase === 'after' ? '여행이 끝났어요' : '예정된 장소가 없어요'}</div>
-        <p class="hint mt-4">「일정」 화면에서 장소를 추가하거나, 날짜가 바뀌면 이 화면이 자동으로 다음 날을 안내합니다.</p>
-        <div class="hn-actions">
-          <button class="btn btn-primary" data-action="go-day" data-day="${m.day.id}">일정 보기</button>
-        </div>
-      </div>`);
-  }
-
-  // 오늘의 타임라인 목록
-  if (m.rows.length) {
-    parts.push(`<div class="section-label">DAY ${m.day.dayNum} 일정 전체 · ${esc(formatDateKo(m.day.date))}${m.isPreview ? ' (미리보기)' : m.nextIsTomorrow ? ' (내일)' : ''}</div>`);
-    parts.push('<div class="today-list">');
-    for (const r of m.rows) {
-      const s = r.stop;
-      const cat = CATS[s.cat] || CATS.etc;
-      const startP = r.plannedStartMin != null ? formatTimeWithDay(r.plannedStartMin) : null;
-      const isNext = nr && nr.stop.id === s.id && s.id;
-      const subBits = [];
-      if (s.fixed) subBits.push('고정');
-      if (r.conflict && (r.conflict.type === 'delay' || r.conflict.type === 'tight')) subBits.push(`⚠ ${r.conflict.message}`);
-      if (s.bookingStatus && s.bookingStatus.includes('대조')) subBits.push('바우처 대조 필요');
-      parts.push(`
-        <div class="today-row${isNext ? ' is-next' : ''}" data-action="open-stop" data-id="${s.id}">
-          <span class="tr-time">${startP ? esc(startP.text) : '미정'}</span>
-          <span class="num-badge" style="width:26px;height:26px;font-size:12px;background:${cat.color}">${r.number}</span>
-          <span class="grow">
-            <span class="tr-title">${esc(s.title)}</span>
-            <div class="tr-sub">${esc(subBits.join(' · ') || cat.label)}</div>
-          </span>
-          ${startP && startP.suffix ? `<span class="pill pill-warn">${esc(startP.suffix)}</span>` : ''}
-        </div>`);
-    }
-    parts.push('</div>');
-  } else {
-    parts.push(`<div class="panel empty-state">Day ${m.day.dayNum}은(는) 아직 <strong>미입력</strong>입니다. 「일정」에서 장소를 추가해 보세요.</div>`);
-  }
+  parts.push('<div class="dash-col dash-col-right">');
+  parts.push(renderDashBudgetCard());
+  parts.push(renderDashBookingCard());
+  parts.push('</div>');
+  parts.push('</div>'); // dash-grid
 
   // 오프라인 준비 상태
   parts.push(`
@@ -749,8 +653,384 @@ function renderTodayView() {
     </div>`);
 
   parts.push('</div>');
-  parts.push(`<div class="hint today-brand-footer" style="text-align:center;padding:6px 0 18px">대위의 공유 여행 플래너 · v${esc(APP_VERSION)}</div>`);
+  const updated = trip.updatedAt ? formatDateTimeInTz(trip.updatedAt, trip.homeTz) : '';
+  parts.push(`<div class="hint today-brand-footer dash-footer" style="text-align:center;padding:10px 0 20px">대위의 공유 여행 플래너 · v${esc(APP_VERSION)} · 화면 테마: ${esc(skinLabel(ui.skin))}${updated ? ` · 일정 마지막 변경 ${esc(updated)} KST` : ''}</div>`);
   return parts.join('');
+}
+
+/** 오늘의 여정 카드 — 원형 진행 링 · WITA/KST 이중 시계 · 다음 일정 배지 · 이동 거리/남은 일정/날씨 요약 */
+function renderJourneyCard(m, progress, travel, wInfo, ddayLine) {
+  const trip = m.trip;
+  const localAbbr = TZ_ABBR[trip.localTz] || trip.localTz;
+  const homeAbbr = TZ_ABBR[trip.homeTz] || trip.homeTz;
+  const ring = buildProgressRing(progress.pct);
+  const nr = m.nextRow;
+  const remaining = Math.max(0, progress.total - progress.done);
+  const weatherSummary = wInfo.state === 'ok' ? `${wInfo.icon} ${wInfo.label}` : '날씨 미확인';
+  const distanceText = travel.knownMeters ? formatDistance(travel.meters) : '미확인';
+  const nextStart = nr && nr.plannedStartMin != null ? formatTimeWithDay(nr.plannedStartMin) : null;
+  const nextBadge = nr
+    ? `<button class="next-badge-btn" data-action="open-stop" data-id="${nr.stop.id}" title="다음 장소 상세 보기"><span class="nb-ico" aria-hidden="true">📍</span><span class="nb-text">${esc(`${nr.number}. ${nr.stop.title}`)}${nextStart ? ` · ${esc(nextStart.text)}${nextStart.suffix ? ` ${esc(nextStart.suffix)}` : ''} ${m.inProgress ? '진행 중' : '출발'}` : ' · 시작 시각 미정'}</span></button>`
+    : '<div class="next-badge-empty">예정된 장소가 없어요</div>';
+  const phasePill = m.phase === 'before' ? `D-${Math.max(0, m.dday ?? 0)}` : (m.phase === 'after' ? '여행 종료' : '여행 중');
+  const subTitle = m.day.label ? m.day.label : `${trip.title} · ${formatDateKo(m.day.date)}`;
+  return `<section class="glass-card journey-card" aria-label="오늘의 여정">
+    <div class="gc-head">
+      <div class="gc-head-main">
+        <div class="gc-title">오늘의 여정 · <span class="gc-day">Day ${m.day.dayNum}</span></div>
+        <div class="gc-sub">${esc(subTitle)}</div>
+      </div>
+      <span class="pill pill-blue">${esc(phasePill)}</span>
+    </div>
+    <div class="gc-progress">
+      <div class="progress-ring" role="img" aria-label="오늘 일정 ${progress.done}/${progress.total} 완료 · 진행률 ${progress.pct}%">
+        <svg viewBox="0 0 120 120" aria-hidden="true" focusable="false">
+          <defs>
+            <linearGradient id="tpRingGrad" x1="0" y1="0" x2="1" y2="1">
+              <stop offset="0" stop-color="#22d3ee"/><stop offset=".5" stop-color="#818cf8"/><stop offset="1" stop-color="#fb7185"/>
+            </linearGradient>
+          </defs>
+          <circle class="ring-track" cx="60" cy="60" r="${ring.r}" fill="none" stroke-width="${ring.stroke}"/>
+          <circle class="ring-value" cx="60" cy="60" r="${ring.r}" fill="none" stroke="url(#tpRingGrad)" stroke-width="${ring.stroke}" stroke-linecap="round" stroke-dasharray="${ring.dash} ${ring.gap}" transform="rotate(-90 60 60)"/>
+        </svg>
+        <div class="ring-center"><strong class="ring-count">${progress.done} / ${progress.total} 완료</strong><span class="ring-pct">진행률 ${progress.pct}%</span></div>
+      </div>
+      <ul class="journey-legend">
+        <li><span class="dot dot-done"></span><span>완료</span><strong>${progress.done}건</strong></li>
+        <li><span class="dot dot-active"></span><span>진행중</span><strong>${progress.active}건</strong></li>
+        <li><span class="dot dot-pending"></span><span>대기</span><strong>${progress.pending}건</strong></li>
+      </ul>
+    </div>
+    <div class="dual-clock">
+      <div class="dc-box"><span class="dc-tz">현지 시각 · ${esc(localAbbr)}</span><strong class="dc-time">${esc(m.local.time)}</strong><span class="dc-sub">${esc(trip.localTz)}</span></div>
+      <div class="dc-box"><span class="dc-tz">한국 시각 ${esc(homeAbbr)}</span><strong class="dc-time">${esc(m.home.time)}</strong><span class="dc-sub">${esc(m.home.date)} ${weekdayKo(m.home.date)}요일</span></div>
+    </div>
+    ${ddayLine}
+    ${nextBadge}
+    <div class="gc-stats">
+      <div class="gc-stat"><span class="gcs-label">이동 거리</span><strong class="gcs-value">${esc(distanceText)}</strong></div>
+      <div class="gc-stat"><span class="gcs-label">남은 일정</span><strong class="gcs-value">${remaining}개</strong></div>
+      <div class="gc-stat"><span class="gcs-label">날씨</span><strong class="gcs-value">${esc(weatherSummary)}</strong></div>
+    </div>
+  </section>`;
+}
+
+/** 다음 일정 카드 — 출발 시각(depart-by) · 고정 예약까지 여유(.hn-stat) · 주소 복사/길찾기 */
+function renderTodayNextCard(m) {
+  const trip = m.trip;
+  const localAbbr = TZ_ABBR[trip.localTz] || trip.localTz;
+  const nr = m.nextRow;
+  if (!nr) {
+    return `
+      <div class="glass-card hero-next">
+        <div class="hn-kicker">다음 장소</div>
+        <div class="hn-title">${m.phase === 'after' ? '여행이 끝났어요' : '예정된 장소가 없어요'}</div>
+        <p class="hint mt-4">「일정」 화면에서 장소를 추가하거나, 날짜가 바뀌면 이 화면이 자동으로 다음 날을 안내합니다.</p>
+        <div class="hn-actions">
+          <button class="btn btn-primary" data-action="go-day" data-day="${m.day.id}">일정 보기</button>
+        </div>
+      </div>`;
+  }
+  const s = nr.stop;
+  const cat = CATS[s.cat] || CATS.etc;
+  const startP = nr.plannedStartMin != null ? formatTimeWithDay(nr.plannedStartMin) : null;
+  const arriveP = nr.arriveMin != null ? formatTimeWithDay(nr.arriveMin) : null;
+  const kicker = m.inProgress ? '지금 진행 중' : m.nextIsTomorrow ? '내일 다음 장소' : m.isPreview ? '여행 전 미리보기 · 첫 장소' : '다음 장소';
+  const timeLine = [
+    startP ? `시작 ${startP.text}${startP.suffix ? ` ${startP.suffix}` : ''}` : '시작 시각 미정',
+    s.fixed ? '고정 예약' : '유동',
+    `체류 ${formatDuration(s.durationMin)}`,
+    arriveP ? `종료 예상 ${arriveP.text}${arriveP.suffix ? ` ${arriveP.suffix}` : ''}` : (nr.index > 0 && nr.startMin != null ? '종료 예상 미확인' : ''),
+  ].filter(Boolean).join(' · ');
+
+  let departVal = '미확인';
+  let departSub = '';
+  let departCls = '';
+  if (m.depart && !m.depart.unknown && m.depart.departMin != null) {
+    const dp = formatTimeWithDay(m.depart.departMin);
+    departVal = `${dp.text}${dp.suffix ? ` ${dp.suffix}` : ''}`;
+    if (m.depart.firstStop) departSub = `첫 장소 시작 시각 (${localAbbr})`;
+    else departSub = `이동 ${formatDuration(nr.travelMin)} + 여유 ${formatDuration(nr.bufferBefore != null ? nr.bufferBefore : (nr.stop.bufferMin || 0))} 기준`;
+    departCls = dp.dayOffset > 0 ? 'is-warn' : '';
+  } else if (m.depart && m.depart.unknownTravel) {
+    departSub = '이동시간 미확인 — 일정 화면에서 직접 입력하세요';
+    departCls = 'is-warn';
+  } else if (nr.index === 0 && nr.plannedStartMin == null) {
+    departSub = '시작 시각이 입력되지 않았어요';
+    departCls = 'is-warn';
+  }
+
+  let slackVal = '없음';
+  let slackSub = '';
+  let slackCls = '';
+  let slackBanner = '<div class="slack-banner slack-muted">오늘 남은 고정 예약이 없거나, 다음 고정 예약이 없습니다.</div>';
+  if (m.slack) {
+    const t = m.slack.target;
+    const tName = `${t.number}. ${t.stop.title}`;
+    // v1.8.1-local: null·undefined·NaN → '여유 null분'이 찍히던 버그 수정(값이 없으면 숫자 없이 '미확인')
+    const slackMin = finiteSlackMinutes(m.slack.slack);
+    if (m.slack.type === 'delay') {
+      const lateMin = slackMin == null ? 0 : slackMin;
+      slackVal = `${formatDuration(lateMin)} 지연`;
+      slackSub = `다음 고정: ${tName} (${formatTime(t.plannedStartMin)})`;
+      slackCls = 'is-danger';
+      slackBanner = `<div class="slack-banner slack-danger">⚠ 다음 고정 예약 <strong>${esc(tName)} ${esc(formatTime(t.plannedStartMin))}</strong>까지 <strong>${esc(formatDuration(lateMin))} 지연</strong> 경고 — 일정 화면에서 시각을 조정하세요.</div>`;
+    } else if (m.slack.type === 'tight') {
+      slackVal = `여유 ${slackMin == null ? 0 : slackMin}분`;
+      slackSub = `다음 고정: ${tName} (${formatTime(t.plannedStartMin)})`;
+      slackCls = 'is-warn';
+      slackBanner = `<div class="slack-banner slack-warn">⏳ 다음 고정 예약 <strong>${esc(tName)}</strong>까지 여유가 <strong>${slackMin == null ? 0 : slackMin}분</strong>뿐이에요.</div>`;
+    } else if (m.slack.type === 'unknown' || slackMin == null) {
+      slackVal = '미확인';
+      slackSub = `다음 고정: ${tName} (${formatTime(t.plannedStartMin)}) · ${m.slack.type === 'unknown' ? '이동시간 미확인' : '여행 시작 후 실시간 계산'}`;
+      slackCls = 'is-warn';
+      slackBanner = m.slack.type === 'unknown'
+        ? `<div class="slack-banner slack-warn">❔ 다음 고정 예약 <strong>${esc(tName)} ${esc(formatTime(t.plannedStartMin))}</strong>까지 여유를 계산하려면 이동시간을 입력해야 합니다.</div>`
+        : `<div class="slack-banner slack-warn">❔ 다음 고정 예약 <strong>${esc(tName)} ${esc(formatTime(t.plannedStartMin))}</strong>까지 여유는 여행 기간(현지 시각)에 실시간으로 계산됩니다.</div>`;
+    } else {
+      slackVal = `${formatDuration(slackMin)} 남음`;
+      slackSub = `다음 고정: ${tName} (${formatTime(t.plannedStartMin)})${m.slack.firstStopLive ? ' · 시작까지' : ' · 도착 예상 기준'}`;
+      slackCls = 'is-ok';
+      slackBanner = `<div class="slack-banner slack-ok">✅ 다음 고정 예약 <strong>${esc(tName)} ${esc(formatTime(t.plannedStartMin))}</strong>까지 여유 <strong>${esc(formatDuration(slackMin))}</strong>.</div>`;
+    }
+  }
+
+  const dirTo = { lat: Number.isFinite(s.lat) ? s.lat : null, lng: Number.isFinite(s.lng) ? s.lng : null, address: s.address, title: s.title };
+  const dirUrl = MapApi.googleMapsDirectionsUrl(dirTo, null, traversalModeForLeg(nr.leg));
+  const copyTextVal = s.address || (Number.isFinite(s.lat) && Number.isFinite(s.lng) ? `${s.lat}, ${s.lng}` : s.title);
+
+  return `
+    <div class="glass-card hero-next">
+      <div class="hn-kicker">${esc(kicker)} · Day ${m.day.dayNum} ${esc(formatDateKo(m.day.date))}${m.day.label ? ` · ${esc(m.day.label)}` : ''}</div>
+      <div class="hn-main">
+        <span class="num-badge num-badge-lg" style="background:${cat.color}">${nr.number}</span>
+        <div class="grow">
+          <div class="hn-title">${esc(s.title)}</div>
+          <div class="hn-meta">${esc(timeLine)}</div>
+          ${s.address ? `<div class="hn-address">📍 ${esc(s.address)}</div>` : ''}
+          ${s.aiHighlights ? `<div class="card-hl">✨ ${esc(s.aiHighlights)}</div>` : ''}
+          ${nr.conflict && (nr.conflict.type === 'delay' || nr.conflict.type === 'tight') ? `<div class="card-conflict conflict-${nr.conflict.type}">⚠ ${esc(nr.conflict.message)}</div>` : ''}
+        </div>
+      </div>
+      <div class="hn-grid">
+        <div class="hn-stat ${departCls}">
+          <div class="st-label">출발 시각 (depart-by)</div>
+          <div class="st-value">${esc(departVal)}</div>
+          <div class="st-sub">${esc(departSub)}</div>
+        </div>
+        <div class="hn-stat ${slackCls}">
+          <div class="st-label">다음 고정 예약까지 여유</div>
+          <div class="st-value">${esc(slackVal)}</div>
+          <div class="st-sub">${esc(slackSub)}</div>
+        </div>
+      </div>
+      ${slackBanner}
+      <div class="hn-actions">
+        <button class="btn btn-primary" data-action="copy-address" data-id="${s.id}" data-text="${esc(copyTextVal)}">📋 주소 복사</button>
+        <a class="btn btn-blue" href="${esc(dirUrl)}" target="_blank" rel="noopener">🧭 길찾기 (Google Maps)</a>
+        <button class="btn" data-action="open-stop" data-id="${s.id}">상세 보기</button>
+        <button class="btn btn-ghost" data-action="go-day" data-day="${m.day.id}">이 날 일정 보기 →</button>
+      </div>
+    </div>`;
+}
+
+/** 시간표 카드 — 왼쪽 2줄 시간 기둥(시작/종료) + 슬림 카드 + 🔒 고정 배지 + 탭 시 시간 팝업/상세 이동 */
+function renderDashScheduleCard(m, progress, live) {
+  const rows = m.rows || [];
+  const nr = m.nextRow;
+  const head = `<div class="gc-head">
+      <div class="gc-head-main">
+        <div class="gc-title">시간표 · <span class="gc-day">Day ${m.day.dayNum}</span></div>
+        <div class="gc-sub">${rows.length}곳 · ${esc(formatDateKo(m.day.date))}${m.nextIsTomorrow ? ' · 내일' : m.isPreview ? ' · 미리보기' : ''}</div>
+      </div>
+      <button class="btn btn-sm" data-action="go-day" data-day="${m.day.id}">일정 보기 →</button>
+    </div>`;
+  if (!rows.length) {
+    return `<section class="glass-card schedule-card" aria-label="시간표">${head}<div class="empty-state">Day ${m.day.dayNum}은(는) 아직 <strong>미입력</strong>입니다. 「일정」에서 장소를 추가해 보세요.</div></section>`;
+  }
+  const items = rows.map((r) => {
+    const s = r.stop;
+    const cat = CATS[s.cat] || CATS.etc;
+    const startP = r.plannedStartMin != null ? formatTimeWithDay(r.plannedStartMin) : null;
+    const explicitEnd = explicitEndMin(s) != null;
+    const endMin = computeStopEndMin(r.plannedStartMin, s);
+    const endP = endMin != null ? formatTimeWithDay(endMin) : null;
+    const isNext = nr && nr.stop.id === s.id;
+    let state = 'pending';
+    let stateLabel = '대기';
+    if (live) {
+      if (r.endMin != null && m.local.minutes >= r.endMin) { state = 'done'; stateLabel = '완료'; }
+      else if (isNext) { state = m.inProgress ? 'active' : 'next'; stateLabel = m.inProgress ? '진행 중' : '예정'; }
+    } else if (isNext) { state = 'next'; stateLabel = m.phase === 'before' ? '첫 장소' : '다음'; }
+    return `<div class="tp-row${state === 'done' ? ' is-done' : ''}${isNext ? ' is-next' : ''}">
+      <div class="tp-timecol${startP ? '' : ' is-tbd'}${explicitEnd ? ' is-explicit-end' : ''}" data-action="open-time-sheet" data-id="${s.id}" role="button" tabindex="0" aria-label="${esc(s.title)} 시간만 수정" title="${startP ? '눌러서 시간만 수정' : '눌러서 시작·종료 시간 입력'}">
+        <span class="tp-start">${startP ? esc(startP.text) : '미정'}</span>
+        <span class="tp-end${explicitEnd ? ' is-explicit' : ''}">${esc(endP ? endP.text : '')}${endP && endP.suffix ? `<small class="tc-dayoff">${esc(endP.suffix)}</small>` : ''}</span>
+      </div>
+      <article class="tp-card" data-action="open-stop" data-id="${s.id}" title="눌러서 상세 보기">
+        <span class="tp-dot" style="background:${cat.color}" aria-hidden="true"></span>
+        <div class="tp-main">
+          <div class="tp-title">${state === 'done' ? '<span class="tp-check" aria-label="완료">✓</span> ' : ''}${esc(s.title)}</div>
+          <div class="tp-sub">${esc(`체류 ${formatDuration(s.durationMin)} · ${cat.label}`)}${startP && startP.suffix ? ` · ${esc(startP.suffix)}` : ''}${r.conflict && (r.conflict.type === 'delay' || r.conflict.type === 'tight') ? ` · ⚠ ${esc(r.conflict.message)}` : ''}</div>
+        </div>
+        <div class="tp-chips">
+          ${s.fixed ? '<span class="pill pill-blue">🔒 고정</span>' : ''}
+          ${s.bookingStatus ? `<span class="pill ${bookingPillClass(s.bookingStatus)}">${esc(s.bookingStatus)}</span>` : `<span class="pill tp-state-${state}">${esc(stateLabel)}</span>`}
+        </div>
+      </article>
+    </div>`;
+  }).join('');
+  return `<section class="glass-card schedule-card" aria-label="시간표">${head}<div class="tp-list">${items}</div>
+    <div class="tp-foot hint">시간 기둥을 누르면 시간만 바꾸는 팝업이, 카드를 누르면 장소 상세가 열려요. · 완료 ${progress.done}/${progress.total}</div></section>`;
+}
+
+/** 동선 지도 미리보기 카드 — 지도 API 를 부르지 않는 배경 없는 SVG 프리뷰 + 「일정」 탭의 실제 지도 열기 */
+function renderDashRouteCard(m, travel) {
+  const svg = buildRoutePreviewSvg(m.rows, { width: 560, height: 250, title: `Day ${m.day.dayNum} 동선 미리보기` });
+  const cats = CAT_ORDER.filter((c) => m.rows.some((r) => (r.stop.cat || 'etc') === c));
+  const distBits = [travel.knownMeters ? `총 이동 ${formatDistance(travel.meters)}` : '이동 거리 미확인'];
+  if (travel.knownMinutes) distBits.push(`이동 ${formatDuration(travel.minutes)}`);
+  let nextLegHtml = '';
+  if (m.nextRow && m.nextRow.index > 0) {
+    const r = m.nextRow;
+    const prev = m.rows[r.index - 1];
+    const dist = r.leg && Number.isFinite(r.leg.roadDistanceM) ? r.leg.roadDistanceM : r.straightM;
+    nextLegHtml = `<div class="route-next-leg">
+      <span class="rnl-pin" style="background:${(CATS[r.stop.cat] || CATS.etc).color}">${r.number}</span>
+      <div class="rnl-main"><strong>${esc(r.stop.title)}</strong><span>${prev ? `${prev.number}. ${esc(prev.stop.title)} → ` : ''}${r.travelMin != null ? esc(formatDuration(r.travelMin)) : '이동시간 미확인'}${Number.isFinite(dist) && dist > 0 ? ` · ${esc(formatDistance(dist))}` : ''}</span></div>
+      <button class="btn btn-sm btn-ghost" data-action="open-stop" data-id="${r.stop.id}" aria-label="다음 장소 상세 보기">→</button>
+    </div>`;
+  }
+  return `<section class="glass-card route-card" aria-label="동선 지도 미리보기">
+    <div class="gc-head">
+      <div class="gc-head-main">
+        <div class="gc-title">Day ${m.day.dayNum} 동선 지도</div>
+        <div class="gc-sub">${esc(distBits.join(' · '))}</div>
+      </div>
+      <div class="route-cats" aria-label="카테고리 범례">${cats.map((c) => `<span class="route-cat-chip"><span class="cat-dot" style="background:${CATS[c].color}"></span>${CATS[c].icon} ${esc(CATS[c].label)}</span>`).join('')}</div>
+    </div>
+    <div class="route-preview">
+      ${svg ? `<div class="route-svg">${svg}</div>` : '<div class="empty-state">좌표가 있는 장소가 없어 동선 미리보기를 그릴 수 없어요.</div>'}
+      ${nextLegHtml}
+    </div>
+    <div class="route-foot">
+      <span class="hint">지도 API 를 부르지 않는 SVG 미리보기예요 — 실제 Google 지도·장소 검색은 「일정」 탭에서 열립니다.</span>
+      <button class="btn btn-sm btn-primary" data-action="go-day" data-day="${m.day.id}">🗺 지도 열기</button>
+    </div>
+  </section>`;
+}
+
+/** 현지 날씨 · 환율 · 항공 4-타일 카드 (항공편이 없으면 항공 타일은 숨김) */
+function renderDashTiles(m, wInfo) {
+  const stops = adoptedContext(m.day).stops;
+  const firstCoord = firstValidCoordStop(stops);
+  const validStops = stops.filter((s) => s && s.type !== 'note' && isValidLat(s.lat) && isValidLng(s.lng));
+  const lastStop = validStops[validStops.length - 1];
+  let second = null;
+  if (lastStop && firstCoord && (Math.abs(lastStop.lat - firstCoord.lat) > 1e-4 || Math.abs(lastStop.lng - firstCoord.lng) > 1e-4)) {
+    second = { stop: lastStop, day: m.day, label: String(lastStop.title || '').slice(0, 14) };
+  } else {
+    const days = store.getDays();
+    const idx = days.findIndex((d) => d.id === m.day.id);
+    const nextDay = idx >= 0 ? days[idx + 1] : null;
+    if (nextDay) {
+      const nc = firstValidCoordStop(adoptedContext(nextDay).stops);
+      if (nc) second = { stop: nc, day: nextDay, label: `내일 날씨 · Day ${nextDay.dayNum}` };
+    }
+  }
+  let weather2Html = '';
+  if (second) {
+    const info2 = weatherInfoForStop(second.day, second.stop);
+    weather2Html = `<div class="glass-tile weather-mini" data-weather-state="${esc(info2.state)}">
+      <div class="wt-head"><span class="wt-label">${esc(second.label)}</span>${info2.state === 'ok' ? `<span class="wt-icon" aria-hidden="true">${esc(info2.icon)}</span>` : ''}</div>
+      ${info2.state === 'ok' ? `<div class="wt-val">${esc(info2.label)}</div><div class="wt-sub">${esc(info2.line)}</div>` : `<div class="wt-sub">${esc(info2.line)}</div>`}
+    </div>`;
+  }
+
+  const rateRows = ['IDR', 'USD'].map((cur) => ({ cur, r: store.getRate(cur) })).filter((x) => x.r && Number.isFinite(Number(x.r.toKRW)));
+  const rateHtml = rateRows.length ? `<button class="glass-tile rate-tile" data-action="nav-view" data-view="budget" title="가계부에서 환율 자세히 보기">
+      <div class="wt-head"><span class="wt-label">환율 · IDR/KRW</span><span class="wt-icon" aria-hidden="true">💱</span></div>
+      ${rateRows.map(({ cur, r }) => `<div class="wt-val">1 ${esc(cur)} = ${esc(String(r.toKRW))}원</div><div class="wt-sub">${cur === 'IDR' ? `${esc(r.asOf || '기준일 없음')} · ${esc(isAutoRateSource(r.source) ? '자동 조회' : isSampleRateSource(r.source) ? '예시값 — 확인 필요' : (r.source || '수동'))}` : esc(r.asOf || '')}</div>`).join('')}
+    </button>` : '';
+
+  const flightEntries = [];
+  for (const d of store.getDays()) {
+    const c = adoptedContext(d);
+    for (const s of c.stops) flightEntries.push({ title: s.title, startTime: s.startTime || '', dayNum: d.dayNum, date: d.date });
+  }
+  const flights = extractFlights(flightEntries);
+  let flightHtml = '';
+  if (flights.length) {
+    const f0 = flights[0];
+    const fDay = store.getDays().find((d) => d.dayNum === f0.dayNum);
+    flightHtml = `<button class="glass-tile flight-tile" data-action="go-day" data-day="${fDay ? fDay.id : m.day.id}" title="항공편 일정 보기">
+      <div class="wt-head"><span class="wt-label">항공편 ${esc(f0.code)}</span><span class="wt-icon" aria-hidden="true">✈️</span></div>
+      ${flights.slice(0, 2).map((f) => `<div class="wt-val">${esc(f.code)} · ${f.time ? esc(f.time) : '시각 미확인'}</div><div class="wt-sub">${esc(f.direction || '항공편')}${f.date ? ` · ${esc(f.date.slice(5).replace('-', '.'))}` : ''}${f.dayNum ? ` · Day ${f.dayNum}` : ''}</div>`).join('')}
+    </button>`;
+  }
+
+  return `<section class="glass-card tiles-card" aria-label="현지 날씨 · 환율 · 항공">
+    <div class="gc-head"><div class="gc-head-main"><div class="gc-title">현지 날씨 · 환율 · 항공</div><div class="gc-sub">Open-Meteo 캐시 날씨 · 최신 환율표 · 일정 속 항공편</div></div></div>
+    <div class="dash-tiles">
+      ${renderTodayWeatherCard(m)}
+      ${weather2Html}
+      ${rateHtml}
+      ${flightHtml}
+    </div>
+  </section>`;
+}
+
+function renderDashChecklistCard() {
+  const cp = buildChecklistProgress(store.state.checklist);
+  return `<section class="glass-card compact-card checklist-card" aria-label="체크리스트 진행률">
+    <div class="cc-head"><span class="cc-title">체크리스트 진행률</span><span class="cc-pct">${cp.pct}% 완료</span></div>
+    <div class="progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${cp.pct}"><span style="width:${cp.pct}%"></span></div>
+    <div class="cc-foot"><span class="hint">${cp.done}/${cp.total} 항목 완료</span><button class="btn btn-sm btn-ghost" data-action="nav-view" data-view="check">체크리스트 열기 →</button></div>
+  </section>`;
+}
+
+function renderDashCandidatesCard() {
+  const members = activeMembers();
+  const top = rankCandidates(store.state.wishlist, (id) => store.votesFor(id), members.length, 3);
+  return `<section class="glass-card compact-card candidates-card" aria-label="투표 중인 후보">
+    <div class="cc-head"><span class="cc-title">투표 중인 후보</span><span class="hint">${store.state.wishlist.length}개 후보</span></div>
+    ${top.length ? `<ol class="cand-list">${top.map((c, i) => `<li><span class="cand-rank">${i + 1}</span><span class="cand-name">${esc(c.title)}</span><span class="cand-votes">${c.votes}/${c.total}표</span></li>`).join('')}</ol>` : '<div class="hint">아직 후보가 없어요.</div>'}
+    <div class="cc-foot"><span></span><button class="btn btn-sm btn-ghost" data-action="nav-view" data-view="wishlist">후보·투표 열기 →</button></div>
+  </section>`;
+}
+
+function renderDashBudgetCard() {
+  const summary = buildBudgetSummary(store.state.expenses);
+  const centerTop = summary.totalKRW
+    ? (summary.totalKRW >= 100000 ? `${(Math.round(summary.totalKRW / 10000)).toLocaleString('ko-KR')}만` : summary.totalKRW.toLocaleString('ko-KR'))
+    : '0';
+  const donut = buildDonutSvg(summary.byCategory, { size: 148, thickness: 18, centerTop, centerSub: '지출(원)' });
+  const cats = summary.byCategory.filter((c) => c.krw > 0);
+  return `<section class="glass-card budget-card" aria-label="예산 · 가계부">
+    <div class="gc-head"><div class="gc-head-main"><div class="gc-title">예산 · 가계부</div><div class="gc-sub">지출 ${summary.count}건 · 합계 ${summary.totalKRW.toLocaleString('ko-KR')}원</div></div></div>
+    <div class="budget-body">
+      <div class="budget-donut">${donut}</div>
+      <ul class="budget-legend">
+        ${cats.length ? cats.map((c) => `<li><span class="bl-dot" style="background:${c.color}"></span><span class="bl-name">${esc(c.cat)}</span><span class="bl-pct">${c.pct}%</span><strong class="bl-amt">${c.krw.toLocaleString('ko-KR')}원</strong></li>`).join('') : '<li class="hint">아직 기록된 지출이 없어요. 가계부에서 첫 지출을 추가해 보세요.</li>'}
+      </ul>
+    </div>
+    <div class="route-foot"><span class="hint">지출 시점 환율 스냅샷 기준</span><button class="btn btn-sm" data-action="nav-view" data-view="budget">가계부 열기 →</button></div>
+  </section>`;
+}
+
+function renderDashBookingCard() {
+  const stops = store.state.stops || [];
+  const bs = buildBookingSummary(stops, store.state.vouchers || []);
+  const chips = [];
+  if (bs.booked) chips.push(`<span class="pill pill-ok">예약 완료 ${bs.booked}</span>`);
+  if (bs.needsCheck) chips.push(`<span class="pill pill-warn">바우처 대조 필요 ${bs.needsCheck}</span>`);
+  if (bs.pending) chips.push(`<span class="pill pill-blue">예약 필요·진행 ${bs.pending}</span>`);
+  if (bs.vouchers) chips.push(`<span class="pill">바우처 ${bs.vouchers}</span>`);
+  return `<section class="glass-card booking-card" aria-label="예약 · 바우처 상태">
+    <div class="gc-head"><div class="gc-head-main"><div class="gc-title">예약 · 바우처 상태</div><div class="gc-sub">전체 일정 기준</div></div></div>
+    <div class="booking-chips">${chips.length ? chips.join('') : '<span class="hint">아직 기록된 예약 상태·바우처가 없어요.</span>'}</div>
+    <div class="route-foot"><span class="hint">예약번호는 이 기기에만 저장</span><button class="btn btn-sm" data-action="nav-view" data-view="check">바우처 보관함 →</button></div>
+  </section>`;
 }
 
 /** 일정 색 구분 범례 — js/schema.js 의 CATS 색상·라벨을 그대로 쓴다 */
@@ -2120,26 +2400,36 @@ function renderWishlistView() {
   if (!list.length) {
     parts.push('<div class="panel empty-state">후보가 없습니다. 위에서 후보를 추가해 보세요.</div>');
   }
-  for (const w of list) {
-    const cat = CATS[w.cat] || CATS.etc;
-    const votes = store.votesFor(w.id);
-    parts.push(`
-      <div class="candidate-card">
+  if (list.length) {
+    const ranked = rankCandidates(list, (id) => store.votesFor(id), members.length, list.length);
+    parts.push('<div class="section-label">후보 카드 · 득표순</div>');
+    parts.push('<div class="candidate-grid">');
+    for (const rc of ranked) {
+      const w = list.find((x) => x.id === rc.id);
+      if (!w) continue;
+      const cat = CATS[w.cat] || CATS.etc;
+      const votes = store.votesFor(w.id);
+      const pct = members.length ? Math.round((votes.length / members.length) * 100) : 0;
+      parts.push(`
+      <div class="candidate-card glass-card" data-wish-id="${w.id}">
         <div class="candidate-top">
           <span class="pill" style="background:${cat.color};color:#fff">${cat.icon} ${esc(cat.label)}</span>
           <div class="candidate-title grow">${esc(w.title)}</div>
           <span class="vote-count">${votes.length}/${members.length}표</span>
         </div>
+        <div class="vote-progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${pct}" aria-label="${esc(w.title)} 득표율 ${pct}%"><span style="width:${pct}%"></span></div>
         ${w.memo ? `<div class="hint mt-4">${esc(w.memo)}</div>` : ''}
         ${Number.isFinite(w.lat) && Number.isFinite(w.lng) ? `<div class="hint mt-4">📍 ${w.lat}, ${w.lng}</div>` : '<div class="hint mt-4">📍 좌표 미입력</div>'}
         <div class="vote-row">
-          ${members.map((m) => `<button class="vote-chip${votes.includes(m.personId) ? ' is-voted' : ''}" data-action="wish-vote" data-id="${w.id}" data-person="${esc(m.personId)}" title="${esc(m.label)} 투표">${votes.includes(m.personId) ? '✓' : '○'} ${esc(m.label)}</button>`).join('')}
+          ${members.map((m) => `<button class="vote-chip${votes.includes(m.personId) ? ' is-voted' : ''}" data-action="wish-vote" data-id="${w.id}" data-person="${esc(m.personId)}" title="${esc(m.label)} 투표" aria-pressed="${votes.includes(m.personId)}">${votes.includes(m.personId) ? '✓' : '○'} ${esc(m.label)}</button>`).join('')}
         </div>
         <div class="flex gap-8 mt-8 flex-wrap">
-          <button class="btn btn-sm btn-primary" data-action="wish-promote" data-id="${w.id}">일차에 추가…</button>
+          <button class="btn btn-sm btn-primary" data-action="wish-promote" data-id="${w.id}">＋ 일정에 추가…</button>
           <button class="btn btn-sm btn-danger" data-action="wish-delete" data-id="${w.id}">삭제</button>
         </div>
       </div>`);
+    }
+    parts.push('</div>');
   }
   parts.push('</div>');
   return parts.join('');
@@ -2156,20 +2446,23 @@ function renderCheckView() {
   parts.push('<div class="page-sub">체크리스트 · 역할 배정 · 바우처 보관함(기기 로컬 전용)</div>');
 
   // 체크리스트
-  parts.push('<div class="panel"><div class="panel-title">☑ 체크리스트</div>');
+  const checkAll = buildChecklistProgress(store.state.checklist);
+  parts.push(`<div class="panel"><div class="panel-title">☑ 체크리스트 <span class="pill pill-ok">완료 ${checkAll.done}</span> <span class="pill">남음 ${Math.max(0, checkAll.total - checkAll.done)}</span></div>
+    <div class="check-overview"><div class="progress-bar progress-bar-lg" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${checkAll.pct}"><span style="width:${checkAll.pct}%"></span></div><span class="cc-pct">${checkAll.pct}% · ${checkAll.done}/${checkAll.total}</span></div>`);
   let anyCheck = false;
   for (const g of groups) {
     const items = store.state.checklist.filter((c) => (c.group || '기타') === g);
     if (!items.length) continue;
     anyCheck = true;
     const doneCount = items.filter((c) => c.done).length;
-    parts.push(`<div class="section-label" style="margin-top:8px">${esc(g)} · ${doneCount}/${items.length}</div>`);
+    const gpct = items.length ? Math.round((doneCount / items.length) * 100) : 0;
+    parts.push(`<div class="group-head"><span class="section-label" style="margin-top:8px">${esc(g)} · ${doneCount}/${items.length}</span><div class="progress-bar" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="${gpct}"><span style="width:${gpct}%"></span></div></div>`);
     for (const c of items) {
       parts.push(`
         <div class="check-item${c.done ? ' is-done' : ''}">
-          <input type="checkbox" data-change="check-toggle" data-id="${c.id}" ${c.done ? 'checked' : ''} aria-label="${esc(c.text)}">
+          <input type="checkbox" data-change="check-toggle" data-id="${c.id}" ${c.done ? 'checked' : ''} aria-label="${esc(c.text)}" title="한 번 눌러 완료/해제">
           <span class="check-text">${esc(c.text)}</span>
-          <span class="check-meta">${c.done && c.doneBy ? esc(store.memberLabel(c.doneBy)) : ''}</span>
+          <span class="pill ${c.done ? 'pill-ok' : 'pill-muted'} check-meta">${c.done ? `✓ 완료${c.doneBy ? ` · ${esc(store.memberLabel(c.doneBy))}` : ''}` : '남음'}</span>
           <button class="btn btn-sm btn-ghost" data-action="check-delete" data-id="${c.id}" title="삭제">✕</button>
         </div>`);
     }
@@ -2254,6 +2547,22 @@ function renderBudgetView() {
   const rateStatus = summarizeRateStatus(rates, CURRENCIES);
   const ratePillCls = rateStatus.kind === 'auto' ? 'pill-ok' : (rateStatus.kind === 'manual' ? 'pill-muted' : 'pill-warn');
   parts.push(`<div class="page-sub">다중 통화(${CURRENCIES.length}종) · 지출 시점 환율 스냅샷 · 참여자별 분담 · 자동 정산</div>`);
+
+  // v1.9.0: 지출 요약 도넛 + 분류별 막대
+  const bsum = buildBudgetSummary(expenses);
+  const bCats = bsum.byCategory.filter((c) => c.krw > 0);
+  const bCenter = bsum.totalKRW
+    ? (bsum.totalKRW >= 100000 ? `${Math.round(bsum.totalKRW / 10000).toLocaleString('ko-KR')}만` : bsum.totalKRW.toLocaleString('ko-KR'))
+    : '0';
+  parts.push(`<div class="panel budget-overview">
+    <div class="panel-title">📊 지출 요약 <span class="pill pill-accent">총 ${esc(bsum.totalKRW.toLocaleString('ko-KR'))}원</span></div>
+    <div class="budget-body">
+      <div class="budget-donut">${buildDonutSvg(bsum.byCategory, { size: 156, thickness: 20, centerTop: bCenter, centerSub: '지출(원)', ariaLabel: '가계부 분류별 지출 도넛 차트' })}</div>
+      <div class="budget-bars">
+        ${bCats.length ? bCats.map((c) => `<div class="budget-bar-row"><span class="bb-name">${esc(c.cat)}</span><div class="progress-bar"><span style="width:${c.pct}%;background:${c.color}"></span></div><span class="bb-pct">${c.pct}%</span><strong class="bb-amt">${c.krw.toLocaleString('ko-KR')}원</strong></div>`).join('') : '<div class="hint">아직 지출이 없어요. 지출을 추가하면 분류별 비중이 여기에 표시돼요.</div>'}
+      </div>
+    </div>
+  </div>`);
 
   // 환율
   parts.push(`<div class="panel">
@@ -2354,6 +2663,19 @@ function renderShareView() {
   parts.push('<h1 class="page-title">공유·AI</h1>');
   parts.push('<div class="page-sub">JSON 사본 · AI 패치 diff · PDF/인쇄 · .ics · 오프라인 점검 · 변경 이력</div>');
   parts.push('<div class="notice mb-12">🔒 URL 해시 공유는 사용하지 않습니다(실명·숙소 동선·예약번호·바우처가 주소에 남을 수 있어요). Phase 1 가족 공유는 <strong>민감정보를 뺀 PDF·JSON 내보내기</strong>로만 합니다.</div>');
+
+  // 0) v1.9.0: 화면 테마 (다크 글래스 ↔ 클래식 라이트)
+  const glassOn = ui.skin === SKIN_GLASS;
+  parts.push(`
+    <div class="panel theme-panel" id="theme-settings">
+      <div class="panel-title">🎨 화면 테마</div>
+      <div class="panel-sub">다크 글래스(기본)와 클래식 라이트(v1.8.1 톤)를 바로 전환합니다. 선택은 이 기기에 저장되고 새로고침해도 유지됩니다. 지도(Google Maps)도 다크 글래스에서는 어두운 스타일로 바뀝니다.</div>
+      <div class="segmented skin-segmented" role="group" aria-label="화면 테마 선택">
+        <button class="seg-btn${glassOn ? ' is-active' : ''}" data-action="set-skin" data-skin="glass" aria-pressed="${glassOn}">🌙 다크 글래스</button>
+        <button class="seg-btn${!glassOn ? ' is-active' : ''}" data-action="set-skin" data-skin="classic" aria-pressed="${!glassOn}">☀️ 클래식 라이트</button>
+      </div>
+      <div class="hint mt-8">저장 키: <span class="mono">${esc(THEME_KEY)}</span> = <span class="mono theme-current">${esc(ui.skin)}</span> · 상단바의 테마 버튼으로도 바로 전환할 수 있어요.</div>
+    </div>`);
 
   // 1) JSON 내보내기
   parts.push(`
@@ -2532,6 +2854,7 @@ function renderShareView() {
         <button class="btn btn-primary" data-action="new-seed-trip">🔄 최신 기본 일정(발리 1/20~25)으로 새 여행 만들기</button>
         <button class="btn" data-action="load-seed">현재 여행을 발리 일정(1/20~25)으로 교체</button>
         <button class="btn" data-action="load-demo">가상 데모 여행 불러오기 (합성)</button>
+        <button class="btn" data-action="open-trips">✈️ 여행 전환·목록</button>
       </div>
       <div class="hint mt-8">지금 여행 시드: ${esc(tripSeedVer || '기록 없음(이전 버전)')} · 최신 시드: ${esc(SEED_VERSION)}</div>
     </div>`);
@@ -2844,28 +3167,52 @@ function renderStopInfoView(stop, day) {
     ? `★ ${Number(stop.googleRating).toFixed(1)}${stop.googleRatingCount != null ? ` · 리뷰 ${Number(stop.googleRatingCount).toLocaleString('ko-KR')}` : ''}`
     : '';
   return `
-    <dl class="kv">
-      <dt>카테고리</dt><dd>${(CATS[stop.cat] || CATS.etc).icon} ${esc((CATS[stop.cat] || CATS.etc).label)}</dd>
-      <dt>일차</dt><dd>${day ? `Day ${day.dayNum} · ${esc(formatDateKo(day.date))}` : '—'}</dd>
-      <dt>시작 시각</dt><dd>${stop.startTime ? `${esc(stop.startTime)} (현지)` : '미정'} · ${stop.fixed ? '🔒 고정 예약' : '유동'}</dd>
-      <dt>종료 시각</dt><dd>${esc(endText)}</dd>
-      <dt>체류 / 여유</dt><dd>${esc(formatDuration(effectiveDurationMin(stop)))} / ${esc(formatDuration(stop.bufferMin ?? 0))}</dd>
-      <dt>주소</dt><dd>${stop.address ? esc(stop.address) : '—'}</dd>
-      <dt>좌표</dt><dd>${stop.lat != null && stop.lng != null ? `${esc(String(stop.lat))}, ${esc(String(stop.lng))}` : '— (지도 핀·좌표 직접 입력 가능)'}</dd>
-      <dt>예약 상태</dt><dd>${stop.bookingStatus ? `<span class="pill ${bookingPillClass(stop.bookingStatus)}">${esc(stop.bookingStatus)}</span>` : '—'}</dd>
-      <dt>현지 연락처</dt><dd>${stop.vendorContact ? esc(stop.vendorContact) : '—'}</dd>
-      <dt>왓츠앱</dt><dd>${stop.whatsappUrl ? (safeHttpUrl(stop.whatsappUrl) ? `<a href="${esc(safeHttpUrl(stop.whatsappUrl))}" target="_blank" rel="noopener">${esc(stop.whatsappUrl)}</a>` : esc(stop.whatsappUrl)) : '—'}</dd>
-      <dt>클룩</dt><dd>${stop.klookUrl ? (safeHttpUrl(stop.klookUrl) ? `<a href="${esc(safeHttpUrl(stop.klookUrl))}" target="_blank" rel="noopener">${esc(stop.klookUrl)}</a>` : esc(stop.klookUrl)) : '—'}</dd>
-      ${stop.phone ? `<dt>전화번호</dt><dd>${phoneHref ? `<a href="${esc(phoneHref)}">${esc(stop.phone)}</a>` : esc(stop.phone)}</dd>` : ''}
-      ${webUri ? `<dt>웹사이트</dt><dd><a href="${esc(webUri)}" target="_blank" rel="noopener">${esc(stop.websiteUri)}</a></dd>` : ''}
-      ${stop.openingHours ? `<dt>영업시간 (Google)</dt><dd>${esc(stop.openingHours).replace(/\n/g, '<br>')}<div class="hint">Google Places 정보 — 방문 전 한 번 더 확인하세요</div></dd>` : ''}
-      <dt>영업시간 참고</dt><dd>${stop.hoursNote ? esc(stop.hoursNote) : '—'}</dd>
-      ${ratingBits ? `<dt>Google 평점</dt><dd>${esc(ratingBits)}</dd>` : ''}
-      ${gmapUri ? `<dt>구글 지도</dt><dd><a href="${esc(gmapUri)}" target="_blank" rel="noopener">구글 지도에서 보기</a></dd>` : ''}
-      <dt>특색 (AI 조사)</dt><dd>${stop.aiHighlights ? esc(stop.aiHighlights) : '—'}${stop.aiHighlights ? '<div class="hint">AI 조사 값 — 방문 전 재확인</div>' : ''}</dd>
-      <dt>예약번호</dt><dd>${stop.bookingRef ? `<span class="mono">${esc(stop.bookingRef)}</span> <span class="hint">(기기 로컬 · 내보내기 기본 제외)</span>` : '—'}</dd>
-      <dt>플랜 B</dt><dd>${hasPb ? `${esc(pb.title || '(이름 없음)')}${pb.lat != null ? ` · ${pb.lat}, ${pb.lng}` : ''}${pb.memo ? `<div class="hint">${esc(pb.memo)}</div>` : ''}` : '—'}</dd>
-    </dl>
+    <div class="info-summary">
+      <span class="pill" style="background:${(CATS[stop.cat] || CATS.etc).color};color:#fff">${(CATS[stop.cat] || CATS.etc).icon} ${esc((CATS[stop.cat] || CATS.etc).label)}</span>
+      ${stop.fixed ? '<span class="pill pill-blue">🔒 고정 예약</span>' : '<span class="pill pill-muted">유동</span>'}
+      ${stop.bookingStatus ? `<span class="pill ${bookingPillClass(stop.bookingStatus)}">${esc(stop.bookingStatus)}</span>` : ''}
+      ${hasPb ? '<span class="pill pill-accent">🔁 플랜 B 있음</span>' : ''}
+    </div>
+    <section class="info-card">
+      <div class="info-card-title">⏱ 시간 · 일차</div>
+      <dl class="kv">
+        <dt>카테고리</dt><dd>${(CATS[stop.cat] || CATS.etc).icon} ${esc((CATS[stop.cat] || CATS.etc).label)}</dd>
+        <dt>일차</dt><dd>${day ? `Day ${day.dayNum} · ${esc(formatDateKo(day.date))}` : '—'}</dd>
+        <dt>시작 시각</dt><dd>${stop.startTime ? `${esc(stop.startTime)} (현지)` : '미정'} · ${stop.fixed ? '🔒 고정 예약' : '유동'}</dd>
+        <dt>종료 시각</dt><dd>${esc(endText)}</dd>
+        <dt>체류 / 여유</dt><dd>${esc(formatDuration(effectiveDurationMin(stop)))} / ${esc(formatDuration(stop.bufferMin ?? 0))}</dd>
+      </dl>
+    </section>
+    <section class="info-card">
+      <div class="info-card-title">📍 위치</div>
+      <dl class="kv">
+        <dt>주소</dt><dd>${stop.address ? esc(stop.address) : '—'}</dd>
+        <dt>좌표</dt><dd>${stop.lat != null && stop.lng != null ? `${esc(String(stop.lat))}, ${esc(String(stop.lng))}` : '— (지도 핀·좌표 직접 입력 가능)'}</dd>
+        ${gmapUri ? `<dt>구글 지도</dt><dd><a href="${esc(gmapUri)}" target="_blank" rel="noopener">구글 지도에서 보기</a></dd>` : ''}
+      </dl>
+    </section>
+    <section class="info-card">
+      <div class="info-card-title">🎫 예약 · 연락처</div>
+      <dl class="kv">
+        <dt>예약 상태</dt><dd>${stop.bookingStatus ? `<span class="pill ${bookingPillClass(stop.bookingStatus)}">${esc(stop.bookingStatus)}</span>` : '—'}</dd>
+        <dt>예약번호</dt><dd>${stop.bookingRef ? `<span class="mono">${esc(stop.bookingRef)}</span> <span class="hint">(기기 로컬 · 내보내기 기본 제외)</span>` : '—'}</dd>
+        <dt>현지 연락처</dt><dd>${stop.vendorContact ? esc(stop.vendorContact) : '—'}</dd>
+        <dt>왓츠앱</dt><dd>${stop.whatsappUrl ? (safeHttpUrl(stop.whatsappUrl) ? `<a href="${esc(safeHttpUrl(stop.whatsappUrl))}" target="_blank" rel="noopener">${esc(stop.whatsappUrl)}</a>` : esc(stop.whatsappUrl)) : '—'}</dd>
+        <dt>클룩</dt><dd>${stop.klookUrl ? (safeHttpUrl(stop.klookUrl) ? `<a href="${esc(safeHttpUrl(stop.klookUrl))}" target="_blank" rel="noopener">${esc(stop.klookUrl)}</a>` : esc(stop.klookUrl)) : '—'}</dd>
+        ${stop.phone ? `<dt>전화번호</dt><dd>${phoneHref ? `<a href="${esc(phoneHref)}">${esc(stop.phone)}</a>` : esc(stop.phone)}</dd>` : ''}
+        ${webUri ? `<dt>웹사이트</dt><dd><a href="${esc(webUri)}" target="_blank" rel="noopener">${esc(stop.websiteUri)}</a></dd>` : ''}
+        ${stop.openingHours ? `<dt>영업시간 (Google)</dt><dd>${esc(stop.openingHours).replace(/\n/g, '<br>')}<div class="hint">Google Places 정보 — 방문 전 한 번 더 확인하세요</div></dd>` : ''}
+        <dt>영업시간 참고</dt><dd>${stop.hoursNote ? esc(stop.hoursNote) : '—'}</dd>
+      </dl>
+    </section>
+    <section class="info-card">
+      <div class="info-card-title">✨ 특색 · 플랜 B</div>
+      <dl class="kv">
+        ${ratingBits ? `<dt>Google 평점</dt><dd>${esc(ratingBits)}</dd>` : ''}
+        <dt>특색 (AI 조사)</dt><dd>${stop.aiHighlights ? esc(stop.aiHighlights) : '—'}${stop.aiHighlights ? '<div class="hint">AI 조사 값 — 방문 전 재확인</div>' : ''}</dd>
+        <dt>플랜 B</dt><dd>${hasPb ? `<strong>${esc(pb.title || '(이름 없음)')}</strong>${pb.lat != null ? ` · ${pb.lat}, ${pb.lng}` : ''}${pb.memo ? `<div class="hint">${esc(pb.memo)}</div>` : ''}` : '—'}</dd>
+      </dl>
+    </section>
     ${stop.duplicateFlag ? `<div class="notice notice-warn mt-12">${esc(stop.duplicateFlag)} — 같은 위치(0m) 중복 등록은 자동 삭제하지 않습니다. 재방문이면 유지, 중복이면 삭제를 선택하세요.</div>` : ''}
     ${!ui.editMode ? '<div class="hint mt-12">정보 수정·삭제·날짜 이동·순서 변경은 <strong>편집 모드</strong>에서 할 수 있어요. 🔒 고정과 🔁 대안으로 변경은 아래 버튼으로 바로 누를 수 있어요.</div>' : ''}`;
 }
@@ -3388,6 +3735,16 @@ const actions = {
     applyTheme();
     saveUI();
     toast(`테마: ${ui.theme === 'auto' ? '자동(시스템)' : ui.theme === 'light' ? '라이트' : '다크'}`);
+  },
+
+  // v1.9.0: 다크 글래스 ↔ 클래식 라이트 즉시 전환 (localStorage['trip_planner_theme_v1'])
+  'toggle-skin': () => {
+    setSkin(toggleSkin(ui.skin));
+  },
+  'set-skin': (el) => {
+    const s = el.dataset.skin === SKIN_CLASSIC ? SKIN_CLASSIC : SKIN_GLASS;
+    if (s === ui.skin) { applyTheme(); return; }
+    setSkin(s);
   },
 
   'lock-device': () => {
@@ -4996,6 +5353,7 @@ async function boot() {
 }
 
 function startApp() {
+  applyTheme(); // v1.9.0: 잠금 게이트부터 저장된 테마(다크 글래스/클래식 라이트) 적용
   gate = createGate({ onUnlock: enterApp });
   if (isUnlocked()) {
     if (gate) gate.hide();

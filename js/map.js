@@ -237,10 +237,10 @@ export function buildOrderDiagram({ stops = [], legs = [], title = '' }) {
     if (i < stops.length - 1) {
       const leg = byFrom.get(s.number);
       const dashed = leg && !leg.solid;
-      svg += `<line x1="${cx}" y1="${cy + 16}" x2="${cx}" y2="${cy + rowH - 16}" stroke="${dashed ? '#94A3B8' : '#2563EB'}" stroke-width="${dashed ? 2 : 3}" ${dashed ? 'stroke-dasharray="4 6"' : ''}/>`;
+      svg += `<line class="tp-diagram-line${dashed ? ' is-dashed' : ''}" x1="${cx}" y1="${cy + 16}" x2="${cx}" y2="${cy + rowH - 16}" stroke="${dashed ? '#94A3B8' : '#2563EB'}" stroke-width="${dashed ? 2 : 3}" ${dashed ? 'stroke-dasharray="4 6"' : ''}/>`;
       if (leg) {
         const txt = `${leg.icon || ''} ${leg.straightText ? `직선 ${leg.straightText}` : ''}${leg.travelText ? ` · ${leg.travelText}` : ''}`.trim();
-        svg += `<text x="60" y="${cy + rowH - 22}" font-size="11" fill="#64748B">${esc(txt)}</text>`;
+        svg += `<text class="tp-diagram-sub" x="60" y="${cy + rowH - 22}" font-size="11" fill="#64748B">${esc(txt)}</text>`;
       }
     }
     svg += `<circle cx="${cx}" cy="${cy}" r="15" fill="${esc(s.catColor || '#64748B')}"/>`;
@@ -248,7 +248,7 @@ export function buildOrderDiagram({ stops = [], legs = [], title = '' }) {
     const titleTxt = String(s.title || '').length > 34 ? `${String(s.title).slice(0, 33)}…` : String(s.title || '');
     svg += `<text x="60" y="${cy + 1}" font-size="14" font-weight="600" fill="currentColor">${esc(titleTxt)}${s.fixed ? ' 🔒' : ''}</text>`;
     const sub = [s.timeText, s.catLabel, s.conflict].filter(Boolean).join(' · ');
-    svg += `<text x="60" y="${cy + 17}" font-size="11" fill="#64748B">${esc(sub)}</text>`;
+    svg += `<text class="tp-diagram-sub" x="60" y="${cy + 17}" font-size="11" fill="#64748B">${esc(sub)}</text>`;
   });
   svg += '</svg>';
   return svg;
