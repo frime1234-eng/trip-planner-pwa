@@ -1,8 +1,9 @@
-// js/maps-config.js — 지도 엔진 설정 (Google Maps 한국어 · 기기별 임시 키)
+// js/maps-config.js — 지도 엔진 설정 (Google Maps 한국어 · 도메인 제한 기본 키 + 기기별 임시 키)
 //
 // 정책
-//  · API 키 원문은 코드·저장소·README 어디에도 하드코딩하지 않는다. (MAPS_CONFIG.googleMapsApiKey 는 빈 문자열)
-//  · 키는 이 기기의 localStorage(trip_planner_gmaps_key_v1)에만 임시 저장하고,
+//  · 웹사이트 제한(https://frime1234-eng.github.io/*)이 걸린 배포용 Google Maps 키를 MAPS_CONFIG.googleMapsApiKey 에 기본값으로 고정한다.
+//    (새로고침·타 기기에서도 바로 한국어 구글 지도가 열리도록. 키는 공개 클라이언트 번들에 포함되므로 반드시 웹사이트 제한을 건 키만 쓴다.)
+//  · 기기별 키는 이 기기의 localStorage(trip_planner_gmaps_key_v1)에 임시 저장해 기본값을 덮어쓸 수 있고,
 //    「공유·AI → 지도 엔진 설정」에서 입력·저장·삭제한다. 내보내기(JSON·PDF)·AI 스냅샷에는 들어가지 않는다.
 //  · 우선순위: localStorage 값 → MAPS_CONFIG.googleMapsApiKey → 둘 다 비어 있으면 무료 Leaflet(OpenStreetMap) 폴백.
 //  · Google Cloud 콘솔에서 키를 웹사이트 제한(https://frime1234-eng.github.io/*)으로 묶어 두는 것을 전제로 한다.
@@ -11,7 +12,7 @@ export const GMAPS_KEY_STORAGE_KEY = 'trip_planner_gmaps_key_v1';
 export const GOOGLE_MAPS_SITE_RESTRICTION = 'https://frime1234-eng.github.io/*';
 
 export const MAPS_CONFIG = {
-  googleMapsApiKey: '', // 하드코딩 금지 — 배포용 키도 여기 넣지 말고 기기별 입력(localStorage)으로만.
+  googleMapsApiKey: "AIzaSyACWX7mI7jScJK7EZWEigfP_nppYs8-HU4", // 웹사이트 제한(https://frime1234-eng.github.io/*) 배포용 기본 키 — 기기 localStorage 값이 있으면 그 값이 우선
   mapId: '',            // AdvancedMarkerElement 사용 시 선택 (비어 있으면 DEMO_MAP_ID 사용)
   language: 'ko',
   region: 'KR',
