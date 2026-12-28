@@ -55,7 +55,10 @@ const ui = {
   theme: 'auto',
   pinMode: false,
   previewPin: null,
-  search: { query: '', results: [], error: '', loading: false, open: false, cached: false, provider: 'google', note: '' },
+  search: {
+    query: '', results: [], error: '', loading: false, open: false, cached: false, provider: 'google', note: '',
+    selectedIndex: null, detail: null, sheetCollapsed: false, // v1.5.1: 목록 ↔ 지도 미리보기 핀·InfoWindow 연동
+  },
   mapEngine: { active: 'google', status: 'idle', error: '', code: '' }, // Google Maps 한국어 단일 엔진 · idle/loading/ready/error
   exportOpts: { includeMemos: false, includeBookingRef: false, includePhotos: false },
   printOpts: { mode: 'all', dayId: null, includeMemos: false, includeBookingRef: false },
@@ -954,7 +957,84 @@ function renderLegBlock(prevStop, curStop, row) {
     </div>`;
 }
 
-/** 모바일 전체 화면 지도 오버레이 — 검색 · 번호 핀/동선 · 하단 일정 순서 카드 가로 스와이프 */
+// ---------- v1.5.1: Google Places 검색 결과 목록 ↔ 지도 미리보기 핀·InfoWindow 연동 ----------
+
+function shortPlaceAddress(r) {
+  const a = String((r && r.displayName) || '').trim();
+  if (!a) return '';
+  const parts = a.split(',').map((x) => x.trim()).filter(Boolean);
+  return parts.length > 2 ? parts.slice(0, 2).join(', ') : a;
+}
+
+/** 검색 결과 카드 1개 — 장소명 · 카테고리(유형) · 별점+리뷰 수 · 짧은 주소 (+ 선택 시 액션 버튼) */
+function renderSearchResultCardHtml(r, i, { overlay = false } = {}) {
+  const s = ui.search;
+  const selected = s.selectedIndex === i;
+  const meta = ratingLine(r);
+  const metaBits = [meta, r.primaryType].filter(Boolean).join(' · ');
+  const addr = shortPlaceAddress(r);
+  const detail = (s.detail && s.detail.placeId && s.detail.placeId === r.placeId) ? s.detail : null;
+  const busy = !!(detail && detail.loading);
+  const pickAction = overlay ? 'mm-pick-result' : 'pick-search-result';
+  const addAction = overlay ? 'mm-add-result' : 'search-add-result';
+  const detailAction = overlay ? 'mm-detail-result' : 'search-detail-result';
+  const actions = (overlay || selected) ? `
+    <div class="sr-actions">
+      <button class="btn btn-sm btn-primary" data-action="${addAction}" data-index="${i}">＋ 이 날 일정에 추가</button>
+      ${r.source === 'google' ? `<button class="btn btn-sm" data-action="${detailAction}" data-index="${i}" ${busy ? 'disabled' : ''}>${busy ? '상세 불러오는 중…' : (detail && detail.data ? '상세 접기' : '상세 보기')}</button>` : ''}
+      <a class="btn btn-sm" href="${esc(MapApi.klookSearchUrl(r.name))}" target="_blank" rel="noopener">🔎 클룩에서 찾기</a>
+    </div>` : '';
+  return `<div class="sr-item sr-card${overlay ? ' mm-result' : ''}${selected ? ' is-selected' : ''}" data-action="${pickAction}" data-index="${i}" role="button" aria-pressed="${selected ? 'true' : 'false'}">
+    <div class="sr-name">${esc(r.name)}${r.source === 'google' ? ' <span class="pill pill-blue">Google</span>' : ''}${selected ? ' <span class="pill pill-ok">선택</span>' : ''}</div>
+    ${metaBits ? `<div class="sr-meta">${esc(metaBits)}</div>` : ''}
+    ${addr ? `<div class="sr-addr">${esc(addr)}</div>` : ''}
+    ${actions}
+  </div>`;
+}
+
+/** 데스크톱 지도 패널 — 지도 왼쪽(옆) 결과 목록 */
+function renderMapSearchResultsHtml() {
+  const s = ui.search;
+  if (!(s.open && (s.results.length || s.error || s.loading || s.note))) return '';
+  return `
+    <div class="map-search-results map-search-list" id="map-search-results">
+      ${s.loading ? '<div class="sr-item muted">검색 중… (Google 장소 검색 · 버튼/Enter로만 조회)</div>' : ''}
+      ${s.note ? `<div class="sr-item sr-note">${esc(s.note)}</div>` : ''}
+      ${s.error ? `<div class="sr-item"><div class="sr-addr">${esc(s.error)}</div><div class="sr-actions"><a class="btn btn-sm" href="${esc(MapApi.googleMapsSearchUrl(null, null, s.query || ''))}" target="_blank" rel="noopener">Google 지도에서 직접 검색</a></div></div>` : ''}
+      ${s.results.map((r, i) => renderSearchResultCardHtml(r, i)).join('')}
+      ${(!s.loading && !s.error && !s.results.length && !s.note) ? '<div class="sr-item muted">검색 결과가 없어요 — 장소 이름을 바꿔 다시 검색해 보세요.</div>' : ''}
+      ${s.detail ? `<div class="map-search-detail">${renderPlaceDetailHtml(s.detail)}</div>` : ''}
+    </div>`;
+}
+
+/** 모바일 지도 오버레이 — 지도 아래 접기 가능한 결과 시트 */
+function renderMobileSearchSheetHtml() {
+  const s = ui.search;
+  if (!(s.open && (s.results.length || s.error || s.loading || s.note))) return '';
+  const collapsed = !!s.sheetCollapsed;
+  return `
+    <div class="mm-results-sheet${collapsed ? ' is-collapsed' : ''}" id="mm-results-sheet">
+      <div class="mm-sheet-head">
+        <strong>${s.loading ? '검색 중…' : `검색 결과 ${s.results.length}곳`}</strong>
+        <button class="btn btn-sm btn-ghost" data-action="mm-sheet-toggle" aria-expanded="${collapsed ? 'false' : 'true'}">${collapsed ? '펼치기 ▲' : '접기 ▼'}</button>
+      </div>
+      ${collapsed ? '' : `<div class="mm-sheet-body map-search-results mm-results">
+        ${s.loading ? '<div class="sr-item muted">검색 중… (Google 장소 검색 · 버튼/Enter로만 조회)</div>' : ''}
+        ${s.note ? `<div class="sr-item sr-note">${esc(s.note)}</div>` : ''}
+        ${s.error ? `<div class="sr-item"><div class="sr-addr">${esc(s.error)}</div><div class="sr-actions"><a class="btn btn-sm" href="${esc(MapApi.googleMapsSearchUrl(null, null, s.query || ''))}" target="_blank" rel="noopener">Google 지도에서 직접 검색</a></div></div>` : ''}
+        ${s.results.map((r, i) => renderSearchResultCardHtml(r, i, { overlay: true })).join('')}
+        ${(!s.loading && !s.error && !s.results.length && !s.note) ? '<div class="sr-item muted">검색 결과가 없어요 — 장소 이름을 바꿔 다시 검색해 보세요.</div>' : ''}
+        ${s.detail ? `<div class="map-search-detail">${renderPlaceDetailHtml(s.detail)}</div>` : ''}
+      </div>`}
+    </div>`;
+}
+
+function renderSearchClearButtonHtml() {
+  const s = ui.search;
+  return (s.open || s.query) ? '<button class="btn btn-sm btn-ghost" data-action="map-search-clear" title="검색 결과와 미리보기 핀 닫기">✕ 지우기</button>' : '';
+}
+
+/** 모바일 전체 화면 지도 오버레이 — 검색 · 번호 핀/동선 · 하단 접기 가능 결과 시트 · 일정 순서 카드 가로 스와이프 */
 function renderMobileMapOverlay(ctx) {
   const day = ctx.day;
   const diagramOn = isDiagramOn();
@@ -963,27 +1043,6 @@ function renderMobileMapOverlay(ctx) {
   const enginePill = googleOn ? 'Google Maps 한국어' : googleLoading ? 'Google Maps 연결 중…' : '오프라인 순서도';
   const s = ui.search;
   const rows = ctx.rows;
-  const resultsHtml = (s.open && (s.results.length || s.error || s.loading || s.note)) ? `
-    <div class="map-search-results mm-results">
-      ${s.loading ? '<div class="sr-item muted">검색 중… (Google 장소 검색 · 버튼/Enter로만 조회)</div>' : ''}
-      ${s.note ? `<div class="sr-item sr-note">${esc(s.note)}</div>` : ''}
-      ${s.error ? `<div class="sr-item"><div class="sr-addr">${esc(s.error)}</div><div class="sr-actions"><a class="btn btn-sm" href="${esc(MapApi.googleMapsSearchUrl(null, null, s.query || ''))}" target="_blank" rel="noopener">Google 지도에서 직접 검색</a></div></div>` : ''}
-      ${s.results.map((r, i) => {
-        const meta = ratingLine(r);
-        return `<div class="sr-item mm-result" data-index="${i}">
-          <div class="sr-name">${esc(r.name)}${r.source === 'google' ? ' <span class="pill pill-blue">Google</span>' : ''}</div>
-          ${(meta || r.primaryType) ? `<div class="sr-meta">${esc([meta, r.primaryType].filter(Boolean).join(' · '))}</div>` : ''}
-          <div class="sr-addr">${esc(r.displayName)} · ${r.lat.toFixed(5)}, ${r.lng.toFixed(5)}</div>
-          <div class="sr-actions">
-            <button class="btn btn-sm" data-action="mm-pick-result" data-index="${i}">지도에서 보기</button>
-            ${r.source === 'google' ? `<button class="btn btn-sm" data-action="mm-detail-result" data-index="${i}">상세 보기</button>` : ''}
-            <button class="btn btn-sm btn-primary" data-action="mm-add-result" data-index="${i}">＋ 일정에 추가</button>
-            <a class="btn btn-sm" href="${esc(MapApi.klookSearchUrl(r.name))}" target="_blank" rel="noopener">🔎 클룩에서 찾기</a>
-          </div>
-        </div>`;
-      }).join('')}
-      ${(!s.loading && !s.error && s.open && !s.results.length && !s.note) ? '<div class="sr-item muted">검색 결과가 없어요 — 장소 이름을 바꿔 다시 검색해 보세요.</div>' : ''}
-    </div>` : '';
   const cards = rows.map((r, i) => {
     const stop = r.stop;
     const cat = CATS[stop.cat] || CATS.etc;
@@ -1003,9 +1062,8 @@ function renderMobileMapOverlay(ctx) {
         <div class="map-search-row">
           <input class="input mm-search-input" type="search" placeholder="장소 이름 검색 (Google 장소 검색 · 버튼/Enter로만 조회)" value="${esc(s.query || '')}" data-enter="map-search" data-bind="searchQuery" autocomplete="off" enterkeyhint="search">
           <button class="btn btn-sm btn-primary" data-action="map-search">검색</button>
+          ${renderSearchClearButtonHtml()}
         </div>
-        ${resultsHtml}
-        ${ui.mmDetail ? renderPlaceDetailHtml(ui.mmDetail) : ''}
         ${ui.previewPin ? `<div class="map-preview-bar"><span>📍 임시 핀: <strong>${esc(String(ui.previewPin.lat))}, ${esc(String(ui.previewPin.lng))}</strong>${ui.previewPin.title ? ` · ${esc(ui.previewPin.title)}` : ''}</span><button class="btn btn-sm btn-primary" data-action="preview-add">이 위치 추가</button><button class="btn btn-sm" data-action="preview-cancel">취소</button></div>` : ''}
         ${renderCatLegend()}
         ${!googleOn && !googleLoading && ui.mapEngine.error ? `<div class="map-tile-warning">⚠ ${esc(ui.mapEngine.error)} <button class="btn btn-sm" data-action="gmap-reconnect">🔄 Google 지도 다시 연결</button></div>` : ''}
@@ -1015,6 +1073,7 @@ function renderMobileMapOverlay(ctx) {
         <div id="mm-map-canvas" class="mm-map-canvas"${diagramOn ? ' hidden' : ''}></div>
         <div id="mm-diagram-slot" class="map-diagram-wrap"${diagramOn ? '' : ' hidden'}>${diagramOn ? buildDayDiagramHtml(ctx) : ''}</div>
       </div>
+      ${renderMobileSearchSheetHtml()}
       <div class="mm-carousel" id="mm-carousel" aria-label="일정 순서 카드 (가로 스와이프)">${cards || '<div class="hint" style="padding:12px">이 날은 장소가 없어요.</div>'}</div>
     </div>`;
 }
@@ -1037,23 +1096,7 @@ function renderMapPanel(ctx) {
   if (diagramOn) {
     bodyHtml = ui.mapScope === 'all' ? buildAllDiagramHtml() : buildDayDiagramHtml(ctx);
   }
-  const resultsHtml = (s.open && (s.results.length || s.error || s.loading || s.note)) ? `
-    <div class="map-search-results">
-      ${s.loading ? '<div class="sr-item muted">검색 중… (Google 장소 검색 · 버튼/Enter로만 조회)</div>' : ''}
-      ${s.note ? `<div class="sr-item sr-note">${esc(s.note)}</div>` : ''}
-      ${s.error ? `<div class="sr-item"><div class="sr-addr">${esc(s.error)}</div><div class="sr-actions"><a class="btn btn-sm" href="${esc(MapApi.googleMapsSearchUrl(null, null, s.query || ''))}" target="_blank" rel="noopener">Google 지도에서 직접 검색</a></div></div>` : ''}
-      ${s.results.map((r, i) => {
-        const meta = ratingLine(r);
-        return `
-        <div class="sr-item" data-action="pick-search-result" data-index="${i}">
-          <div class="sr-name">${esc(r.name)}${r.source === 'google' ? ' <span class="pill pill-blue">Google</span>' : ''}</div>
-          ${(meta || r.primaryType) ? `<div class="sr-meta">${esc([meta, r.primaryType].filter(Boolean).join(' · '))}</div>` : ''}
-          <div class="sr-addr">${esc(r.displayName)} · ${r.lat.toFixed(5)}, ${r.lng.toFixed(5)}</div>
-          <div class="sr-actions"><a class="btn btn-sm" href="${esc(MapApi.klookSearchUrl(r.name))}" target="_blank" rel="noopener">🔎 클룩에서 찾기</a></div>
-        </div>`;
-      }).join('')}
-      ${(!s.loading && !s.error && s.open && !s.results.length && !s.note) ? '<div class="sr-item muted">검색 결과가 없어요 — 지도 핀 찍기·좌표 직접 입력·구글 맵스 링크로 등록하세요.</div>' : ''}
-    </div>` : '';
+  const resultsHtml = renderMapSearchResultsHtml();
 
   const previewHtml = ui.previewPin ? `
     <div class="map-preview-bar">
@@ -1062,7 +1105,7 @@ function renderMapPanel(ctx) {
       <button class="btn btn-sm" data-action="preview-cancel">취소</button>
     </div>` : '';
 
-  const searchHint = 'Google 장소 검색 (Places API New · 버튼/Enter로만 조회 · 상세 정보는 결과의 「상세 보기」를 눌렀을 때만 요청) · 개인 주소·예약정보는 검색어에 넣지 마세요.';
+  const searchHint = 'Google 장소 검색 (Places API New · 버튼/Enter로만 조회 · 결과를 누르면 지도에 미리보기 핀과 정보창이 열립니다 · 상세 정보는 「상세 보기」를 눌렀을 때만 요청) · 개인 주소·예약정보는 검색어에 넣지 마세요.';
   const attribution = googleOn
     ? '지도 © Google · 온라인 전용 · 점선 = 직선 연결, 실선 = 경로 조회 결과 · 핀을 누르면 장소 정보창이 열립니다'
     : googleLoading
@@ -1080,19 +1123,24 @@ function renderMapPanel(ctx) {
         <button class="icon-btn${ui.pinMode ? ' is-active' : ''}" data-action="toggle-pin-mode" title="지도를 눌러 임시 핀 찍기">📍 핀 찍기</button>
       </div>
       <div class="map-body">
-        <div class="map-search-row">
-          <input id="map-search-input" class="input" type="search" placeholder="장소 이름 검색 (Google 장소 검색 · 버튼/Enter로만 조회)" value="${esc(s.query || '')}" data-enter="map-search" data-bind="searchQuery" autocomplete="off" enterkeyhint="search">
-          <button class="btn btn-sm btn-primary" data-action="map-search">검색</button>
+        <div class="map-search-col" id="map-search-col">
+          <div class="map-search-row">
+            <input id="map-search-input" class="input" type="search" placeholder="장소 이름 검색 (Google 장소 검색 · 버튼/Enter로만 조회)" value="${esc(s.query || '')}" data-enter="map-search" data-bind="searchQuery" autocomplete="off" enterkeyhint="search">
+            <button class="btn btn-sm btn-primary" data-action="map-search">검색</button>
+            ${renderSearchClearButtonHtml()}
+          </div>
+          <div class="hint" style="padding:4px 10px 6px;">${esc(searchHint)}</div>
+          ${resultsHtml}
+          ${previewHtml}
+          ${ui.mapEngine.status === 'error' && ui.mapEngine.error ? `<div class="map-tile-warning">⚠ ${esc(ui.mapEngine.error)} <button class="btn btn-sm" data-action="gmap-reconnect">🔄 Google 지도 다시 연결</button></div>` : ''}
+          ${googleLoading ? `<div class="map-tile-warning">${esc(MAP_LOADING_TEXT)}</div>` : ''}
         </div>
-        <div class="hint" style="padding:4px 10px 6px;">${esc(searchHint)}</div>
-        ${resultsHtml}
-        ${previewHtml}
-        ${ui.mapEngine.status === 'error' && ui.mapEngine.error ? `<div class="map-tile-warning">⚠ ${esc(ui.mapEngine.error)} <button class="btn btn-sm" data-action="gmap-reconnect">🔄 Google 지도 다시 연결</button></div>` : ''}
-        ${googleLoading ? `<div class="map-tile-warning">${esc(MAP_LOADING_TEXT)}</div>` : ''}
-        <div id="map-canvas-slot" class="map-canvas-slot"${diagramOn ? ' hidden' : ''}></div>
-        <div id="map-diagram-slot" class="map-diagram-wrap"${diagramOn ? '' : ' hidden'}>${bodyHtml}</div>
-        <div class="map-attribution-note">
-          ${esc(attribution)} · ${ui.pinMode ? '📍 지도를 눌러 임시 핀을 찍으세요' : googleOn ? '핀을 누르면 장소 정보창이 열립니다' : diagramOn ? '순서도에는 일정 순서와 구간 거리가 표시됩니다' : '핀을 누르면 장소 정보창이 열립니다'}
+        <div class="map-canvas-col" id="map-canvas-col">
+          <div id="map-canvas-slot" class="map-canvas-slot"${diagramOn ? ' hidden' : ''}></div>
+          <div id="map-diagram-slot" class="map-diagram-wrap"${diagramOn ? '' : ' hidden'}>${bodyHtml}</div>
+          <div class="map-attribution-note">
+            ${esc(attribution)} · ${ui.pinMode ? '📍 지도를 눌러 임시 핀을 찍으세요' : googleOn ? '핀을 누르면 장소 정보창이 열립니다' : diagramOn ? '순서도에는 일정 순서와 구간 거리가 표시됩니다' : '핀을 누르면 장소 정보창이 열립니다'}
+          </div>
         </div>
       </div>
     </section>`;
@@ -1247,6 +1295,8 @@ function afterRenderPlan() {
   const cbs = {
     onMapClick: (p) => {
       if (!ui.pinMode) return;
+      // 지도를 눌러 임시 핀을 찍으면 검색 선택·미리보기 핀은 해제한다
+      clearSearchSelection();
       ui.previewPin = { lat: p.lat, lng: p.lng, title: '지도에서 찍은 임시 핀' };
       ui.pinMode = false;
       toast('임시 핀을 찍었어요 — "이 위치 추가"로 장소를 등록하세요');
@@ -1288,9 +1338,118 @@ function afterRenderPlan() {
     ? MapApi.buildAllDaysMapData(store, { selectedDayId: ui.dayId, selectedStopId: selectedId })
     : MapApi.buildDayMapData(store, ctx.day.id, ctx.variant.id, ctx.rows, selectedId);
   const fitKey = `google|${overlayOpen ? 'mm' : 'main'}|${ui.dayId}|${scope}|${ctx.variant.id}|${ui.mapVersion}`;
-  const needFit = fitKey !== lastMapFitKey || !!ui.previewPin;
-  GMapApi.renderGoogleMapItems({ markers: data.markers, lines: data.lines, previewPin: ui.previewPin, fit: needFit, fitKey });
-  lastMapFitKey = fitKey;
+  // v1.5.1: 검색 결과를 선택하면 미리보기 핀 + panTo/줌 + InfoWindow (일정 번호 핀·임시 핀과 분리)
+  const searchInfo = buildSearchPreviewInfo();
+  const tempPreview = (ui.previewPin && ui.previewPin.kind !== 'search') ? ui.previewPin : null;
+  const needFit = !searchInfo && (fitKey !== lastMapFitKey || !!tempPreview);
+  GMapApi.renderGoogleMapItems({ markers: data.markers, lines: data.lines, previewPin: tempPreview, searchPin: searchInfo, fit: needFit, fitKey });
+  if (!searchInfo) lastMapFitKey = fitKey;
+}
+
+// ---------- v1.5.1: 검색 결과 선택 · 상세 · 일정 추가 · 지우기 ----------
+
+/** 검색 결과를 선택하면 지도에 그릴 미리보기 핀·InfoWindow 정보 (선택 없으면 null) */
+function buildSearchPreviewInfo() {
+  const s = ui.search;
+  if (!ui.previewPin || ui.previewPin.kind !== 'search' || s.selectedIndex == null) return null;
+  const r = (s.results || [])[s.selectedIndex];
+  if (!r) return null;
+  const d = (s.detail && s.detail.placeId === r.placeId) ? s.detail : null;
+  return {
+    index: s.selectedIndex,
+    lat: r.lat, lng: r.lng,
+    name: r.name, title: r.name,
+    rating: r.rating, userRatingCount: r.userRatingCount,
+    primaryType: r.primaryType || '',
+    address: r.displayName || '',
+    googleMapsURI: r.googleMapsURI || '',
+    placeId: r.placeId || '',
+    details: (d && d.data) || null,
+    detailLoading: !!(d && d.loading),
+    detailError: (d && d.error) || '',
+    openInfo: true,
+    focus: true,
+    zoom: 16,
+  };
+}
+
+function clearSearchSelection() {
+  if (ui.previewPin && ui.previewPin.kind === 'search') ui.previewPin = null;
+  if (ui.search.selectedIndex != null || ui.search.detail) {
+    ui.search = { ...ui.search, selectedIndex: null, detail: null };
+  }
+}
+
+/** 검색 결과 항목 선택 — 목록 하이라이트 + 미리보기 핀(별도 색) + 지도 panTo/줌 + InfoWindow 자동 열기 */
+function selectSearchResult(index) {
+  const i = Number(index);
+  const r = (ui.search.results || [])[i];
+  if (!r) return;
+  ui.search = { ...ui.search, selectedIndex: i, detail: null, sheetCollapsed: false };
+  ui.previewPin = { lat: r.lat, lng: r.lng, title: r.name, kind: 'search', searchIndex: i };
+  if (ui.mapScope === 'all') ui.mapScope = 'day';
+  if (ui.mapCollapsed) ui.mapCollapsed = false;
+  ui.mmDetail = null;
+}
+
+/** 2단계 Place Details — 「상세 보기」를 눌렀을 때만 호출, 다시 누르면 접기 */
+async function toggleSearchDetail(index) {
+  const i = Number.isFinite(Number(index)) && index !== undefined && index !== null ? Number(index) : ui.search.selectedIndex;
+  const r = (ui.search.results || [])[i];
+  if (!r || !r.placeId) { toast('이 결과는 상세 정보를 불러올 수 없어요.', 'warn'); return; }
+  if (ui.search.selectedIndex !== i || !(ui.previewPin && ui.previewPin.kind === 'search')) selectSearchResult(i);
+  const cur = ui.search.detail;
+  if (cur && cur.placeId === r.placeId && !cur.loading) {
+    ui.search = { ...ui.search, detail: null };
+    return;
+  }
+  ui.search = { ...ui.search, detail: { placeId: r.placeId, loading: true, error: '', data: null } };
+  render();
+  const res = await GMapApi.fetchPlaceDetails(r.placeId);
+  if (!ui.search.detail || ui.search.detail.placeId !== r.placeId) return;
+  if (!res.ok) {
+    ui.search = { ...ui.search, detail: { placeId: r.placeId, loading: false, error: res.error || '상세 정보를 불러오지 못했어요.', data: null } };
+    return;
+  }
+  r.details = res.details;
+  ui.search = { ...ui.search, detail: { placeId: r.placeId, loading: false, error: '', data: res.details, cached: !!res.cached } };
+}
+
+/** 「＋ 이 날 일정에 추가」 — 현재 선택된 일차 끝에 즉시 추가(Undo 1단계) + 미리보기 핀·검색 선택 해제 */
+async function addSearchResultToDay(index) {
+  const i = Number.isFinite(Number(index)) && index !== undefined && index !== null ? Number(index) : ui.search.selectedIndex;
+  const r = (ui.search.results || [])[i];
+  if (!r) return false;
+  const day = store.getDay(ui.dayId) || store.getDays()[0];
+  if (!day) { toast('일차가 없습니다.', 'warn'); return false; }
+  const variantId = variantFor(day);
+  const d = (ui.search.detail && ui.search.detail.placeId === r.placeId && ui.search.detail.data) ? ui.search.detail.data : (r.details || null);
+  const cat = typeof GMapApi.inferCategoryFromPlace === 'function' ? GMapApi.inferCategoryFromPlace(r) : 'spot';
+  const created = await store.createStop({
+    dayId: day.id, variantId, title: r.name, cat,
+    lat: r.lat, lng: r.lng, address: r.displayName || '',
+    googlePlaceId: r.placeId || '', googleMapsURI: (d && d.googleMapsURI) || r.googleMapsURI || '',
+    phone: (d && d.phone) || '', openingHours: (d && d.openingHoursText) || '', websiteUri: (d && d.websiteUri) || '',
+    googleRating: r.rating != null ? r.rating : null, googleRatingCount: r.userRatingCount != null ? r.userRatingCount : null,
+    googlePhotoName: (d && d.photoName) || '',
+  }, { label: '지도에서 장소 추가' });
+  // 미리보기 핀·검색 선택 해제 (목록은 남겨 두어 다른 결과도 이어서 추가할 수 있게)
+  if (ui.previewPin && ui.previewPin.kind === 'search') ui.previewPin = null;
+  ui.search = { ...ui.search, selectedIndex: null, detail: null };
+  ui.mmDetail = null;
+  ui.mapVersion += 1;
+  if (typeof GMapApi.closeGoogleInfoWindow === 'function') GMapApi.closeGoogleInfoWindow();
+  const catLabel = CATS[cat] ? CATS[cat].label : '기타';
+  toast(`일정에 추가했어요: ${created.title} · Day ${day.dayNum} 끝 (${catLabel} · ↶ 되돌리기 가능)`, 'ok', 3200);
+  return true;
+}
+
+/** 「✕ 지우기」 — 검색 결과·미리보기 핀·선택·상세·InfoWindow 를 깔끔하게 닫기 */
+function clearSearchAll() {
+  ui.search = { query: '', results: [], error: '', loading: false, open: false, cached: false, provider: 'google', note: '', selectedIndex: null, detail: null, sheetCollapsed: false };
+  if (ui.previewPin && ui.previewPin.kind === 'search') ui.previewPin = null;
+  ui.mmDetail = null;
+  if (typeof GMapApi.closeGoogleInfoWindow === 'function') GMapApi.closeGoogleInfoWindow();
 }
 
 // ---------- 후보·투표 ----------
@@ -2584,6 +2743,7 @@ const actions = {
     await store.switchTrip(id);
     ui.sheet = null; ui.tripsCache = null;
     ui.dayId = null; ui.variantView = {}; ui.selectedStopId = null; ui.editMode = false; ui.mobileMapOpen = false; ui.previewPin = null;
+    clearSearchSelection();
     toast(`여행을 바꿨어요: ${store.getTrip()?.title || ''}`, 'ok');
   },
   'trip-rename-open': (el) => {
@@ -2699,6 +2859,7 @@ const actions = {
   'day-pill': (el) => {
     ui.dayId = el.dataset.day;
     ui.selectedStopId = null;
+    clearSearchSelection();
     ui.previewPin = null;
     ui.mapVersion += 1;
     saveUI();
@@ -2710,6 +2871,8 @@ const actions = {
     ui.selectedStopId = null;
     ui.sheet = null;
     ui.modal = null;
+    clearSearchSelection();
+    ui.previewPin = null;
     ui.mapVersion += 1;
     saveUI();
   },
@@ -3114,43 +3277,10 @@ const actions = {
     const car = document.getElementById('mm-carousel');
     if (car) car.querySelectorAll('.mm-card').forEach((c) => c.classList.toggle('is-active', c.dataset.id === id));
   },
-  'mm-pick-result': (el) => {
-    const r = ui.search.results[Number(el.dataset.index)];
-    if (!r) return;
-    ui.previewPin = { lat: r.lat, lng: r.lng, title: r.name };
-    // 결과 목록은 그대로 두어 바로 「＋ 일정에 추가」를 누를 수 있게 한다
-    toast('임시 핀을 지도에 표시했어요. 지도에서 확인한 뒤 "＋ 일정에 추가"를 누르세요.');
-  },
-  'mm-detail-result': async (el) => {
-    const r = ui.search.results[Number(el.dataset.index)];
-    if (!r || !r.placeId) { toast('이 결과는 상세 정보를 불러올 수 없어요.', 'warn'); return; }
-    ui.mmDetail = { placeId: r.placeId, loading: true, error: '', data: null };
-    render();
-    const res = await GMapApi.fetchPlaceDetails(r.placeId);
-    if (!ui.mmDetail || ui.mmDetail.placeId !== r.placeId) return;
-    if (!res.ok) { ui.mmDetail = { placeId: r.placeId, loading: false, error: res.error || '상세 정보를 불러오지 못했어요.', data: null }; return; }
-    r.details = res.details;
-    ui.mmDetail = { placeId: r.placeId, loading: false, error: '', data: res.details, cached: !!res.cached };
-  },
-  'mm-add-result': async (el) => {
-    const r = ui.search.results[Number(el.dataset.index)];
-    if (!r) return;
-    const day = store.getDay(ui.dayId) || store.getDays()[0];
-    if (!day) { toast('일차가 없습니다.', 'warn'); return; }
-    const d = r.details || null;
-    const created = await store.createStop({
-      dayId: day.id, variantId: variantFor(day), title: r.name, cat: 'spot',
-      lat: r.lat, lng: r.lng, address: r.displayName || '',
-      googlePlaceId: r.placeId || '', googleMapsURI: (d && d.googleMapsURI) || r.googleMapsURI || '',
-      phone: (d && d.phone) || '', openingHours: (d && d.openingHoursText) || '', websiteUri: (d && d.websiteUri) || '',
-      googleRating: r.rating != null ? r.rating : null, googleRatingCount: r.userRatingCount != null ? r.userRatingCount : null,
-      googlePhotoName: (d && d.photoName) || '',
-    }, { label: '지도에서 장소 추가' });
-    ui.search = { ...ui.search, open: false };
-    ui.previewPin = null;
-    ui.mmDetail = null;
-    toast(`일정에 추가했어요: ${created.title}`, 'ok');
-  },
+  'mm-pick-result': (el) => { selectSearchResult(Number(el.dataset.index)); },
+  'mm-detail-result': async (el) => { await toggleSearchDetail(Number(el.dataset.index)); },
+  'mm-add-result': async (el) => { await addSearchResultToDay(Number(el.dataset.index)); },
+  'mm-sheet-toggle': () => { ui.search = { ...ui.search, sheetCollapsed: !ui.search.sheetCollapsed }; },
 
   // 지도
   'toggle-map': () => { ui.mapCollapsed = !ui.mapCollapsed; saveUI(); },
@@ -3173,8 +3303,11 @@ const actions = {
     const q = String(val('.mm-search-input') || val('#map-search-input') || ui.search.query || '').trim();
     if (q.length < 2) { toast('검색어를 2자 이상 입력하세요.', 'warn'); return; }
     ui.mmDetail = null;
+    if (ui.previewPin && ui.previewPin.kind === 'search') ui.previewPin = null;
+    if (typeof GMapApi.closeGoogleInfoWindow === 'function') GMapApi.closeGoogleInfoWindow();
     ui.search = {
       ...ui.search, query: q, loading: true, open: true, error: '', results: [], note: '', provider: 'google',
+      selectedIndex: null, detail: null, sheetCollapsed: false,
     };
     render();
     const res = await runPlaceSearch(q);
@@ -3183,21 +3316,32 @@ const actions = {
       cached: !!res.cached, provider: res.provider || 'google', note: res.note || '',
     };
   },
-  'pick-search-result': (el) => {
-    const r = ui.search.results[Number(el.dataset.index)];
-    if (!r) return;
-    ui.previewPin = { lat: r.lat, lng: r.lng, title: r.name };
-    ui.search = { ...ui.search, open: false };
-    if (ui.mapScope === 'all') ui.mapScope = 'day';
-    if (ui.mapCollapsed) ui.mapCollapsed = false;
-    toast('임시 핀을 표시했어요. 지도에서 위치를 확인한 뒤 "이 위치 추가"를 누르세요.');
+  'pick-search-result': (el) => { selectSearchResult(Number(el.dataset.index)); },
+  'search-add-result': async (el) => { await addSearchResultToDay(Number(el.dataset.index)); },
+  'search-detail-result': async (el) => { await toggleSearchDetail(Number(el.dataset.index)); },
+  'search-iw-add': async (el) => {
+    const i = (el.dataset.index != null && el.dataset.index !== '') ? Number(el.dataset.index) : ui.search.selectedIndex;
+    await addSearchResultToDay(i);
+  },
+  'search-iw-detail': async (el) => {
+    const i = (el.dataset.index != null && el.dataset.index !== '') ? Number(el.dataset.index) : ui.search.selectedIndex;
+    await toggleSearchDetail(i);
+  },
+  'map-search-clear': () => {
+    clearSearchAll();
+    toast('검색 결과와 미리보기 핀을 지웠어요.');
   },
   'preview-add': () => {
     if (!ui.previewPin) return;
     const p = ui.previewPin;
     openAddPlaceModal({ prefill: { lat: p.lat, lng: p.lng, title: String(p.title || '').startsWith('지도에서') || String(p.title || '').includes('임시 핀') ? '' : p.title, address: '' } });
   },
-  'preview-cancel': () => { ui.previewPin = null; ui.pinMode = false; },
+  'preview-cancel': () => {
+    clearSearchSelection();
+    ui.previewPin = null;
+    ui.pinMode = false;
+    if (typeof GMapApi.closeGoogleInfoWindow === 'function') GMapApi.closeGoogleInfoWindow();
+  },
 
   'leg-route': async (el) => {
     const fromId = el.dataset.from;

@@ -586,6 +586,8 @@ let gmapMarkers = [];
 let gmapPolylines = [];
 let gmapInfoWindow = null;
 let gmapPreviewMarker = null;
+let gmapSearchMarker = null; // v1.5.1: 검색 결과 미리보기 핀 — 번호 핀·임시 핀과 분리 관리
+let gmapSearchInfo = null;
 let gmapCallbacks = {};
 let lastMountError = '';
 
@@ -661,11 +663,79 @@ function getLegacyMarkerCtor() {
 export function buildGooglePinContent(marker = {}) {
   if (typeof document === 'undefined') return null;
   const el = document.createElement('div');
-  el.className = `tp-pin tp-gmap-pin${marker.selected ? ' is-selected' : ''}${marker.small ? ' is-small' : ''}${marker.preview ? ' is-preview' : ''}`;
+  const searchPreview = !!marker.searchPreview;
+  el.className = `tp-pin tp-gmap-pin${marker.selected && !searchPreview ? ' is-selected' : ''}${marker.small ? ' is-small' : ''}${searchPreview ? ' is-search-preview' : (marker.preview ? ' is-preview' : '')}`;
   el.style.background = marker.color || '#64748B';
   el.textContent = String(marker.label == null ? '' : marker.label);
   if (marker.title) el.title = String(marker.title);
   return el;
+}
+
+/**
+ * v1.5.1: 검색 결과 미리보기 핀의 InfoWindow 내용 — 장소명·별점·리뷰 수·주소 + 액션 버튼
+ * (`+ 이 날 일정에 추가`, `상세 보기`, `Google 지도`, `클룩`) + 상세(영업시간·전화·웹사이트·대표 사진).
+ * 버튼은 data-action 으로 app.js 의 클릭 위임이 처리한다.
+ */
+export function buildSearchInfoWindowHtml(place = {}) {
+  const name = place.name || place.title || '장소';
+  const mapUrl = /^https?:\/\//i.test(String(place.googleMapsURI || ''))
+    ? String(place.googleMapsURI)
+    : googleMapsSearchUrl(place.lat, place.lng, name);
+  const metaBits = [];
+  if (place.rating != null && Number.isFinite(Number(place.rating))) {
+    const count = place.userRatingCount != null ? ` (${Number(place.userRatingCount).toLocaleString('ko-KR')})` : '';
+    metaBits.push(`★ ${Number(place.rating).toFixed(1)}${count}`);
+  }
+  if (place.primaryType) metaBits.push(String(place.primaryType));
+  const d = place.details || null;
+  const photoUrl = d && d.photoName ? buildPlacePhotoUrl(d.photoName) : '';
+  const hours = d && Array.isArray(d.weekdayDescriptions) && d.weekdayDescriptions.length
+    ? d.weekdayDescriptions.map((x) => esc(x)).join('<br>')
+    : (d && d.openingHoursText ? esc(d.openingHoursText).replace(/\n/g, '<br>') : '');
+  const tel = d && d.phone ? String(d.phone).replace(/[^\d+]/g, '') : '';
+  const web = d && /^https?:\/\//i.test(String(d.websiteUri || '')) ? String(d.websiteUri) : '';
+  const detailHtml = d ? `<div class="giw-detail">
+      ${photoUrl ? `<img class="giw-photo" src="${esc(photoUrl)}" alt="대표 사진" loading="lazy">` : ''}
+      ${hours ? `<div class="giw-row"><span class="giw-label">영업시간</span><div>${hours}</div></div>` : ''}
+      ${d.phone ? `<div class="giw-row"><span class="giw-label">전화</span><div>${tel ? `<a href="tel:${esc(tel)}">${esc(d.phone)}</a>` : esc(d.phone)}</div></div>` : ''}
+      ${web ? `<div class="giw-row"><span class="giw-label">웹</span><div><a href="${esc(web)}" target="_blank" rel="noopener">${esc(d.websiteUri)}</a></div></div>` : ''}
+    </div>` : '';
+  const idxAttr = place.index != null ? ` data-index="${esc(String(place.index))}"` : '';
+  return `<div class="gmap-iw giw-place">
+    <div class="giw-title">${esc(name)}</div>
+    ${metaBits.length ? `<div class="giw-meta">${esc(metaBits.join(' · '))}</div>` : ''}
+    ${place.address ? `<div class="giw-addr">${esc(place.address)}</div>` : ''}
+    ${place.detailLoading ? '<div class="giw-note">상세 정보를 불러오는 중…</div>' : ''}
+    ${place.detailError ? `<div class="giw-note giw-error">${esc(place.detailError)}</div>` : ''}
+    ${detailHtml}
+    <div class="giw-actions">
+      <button class="btn btn-sm btn-primary" data-action="search-iw-add"${idxAttr}>＋ 이 날 일정에 추가</button>
+      <button class="btn btn-sm" data-action="search-iw-detail"${idxAttr}>${d ? '상세 접기' : '상세 보기'}</button>
+      <a class="btn btn-sm" href="${esc(mapUrl)}" target="_blank" rel="noopener">Google 지도</a>
+      <a class="btn btn-sm" href="${esc(klookSearchUrl(name))}" target="_blank" rel="noopener">클룩</a>
+    </div>
+  </div>`;
+}
+
+/**
+ * v1.5.1: Places 결과(primaryType·이름)로 일정 카테고리 추정 — 추정 불가면 'spot'.
+ * 예: '우붓 맛집' 검색 결과(식당·카페) → food, 사원·해변 → spot, 숙소 → stay.
+ */
+export function inferCategoryFromPlace(place = {}) {
+  const raw = [
+    place && place.primaryType,
+    place && place.primaryTypeDisplayName && (place.primaryTypeDisplayName.text || place.primaryTypeDisplayName),
+    place && place.name,
+    place && place.title,
+  ].filter((x) => x != null && x !== '').map((x) => String(x).toLowerCase()).join(' ');
+  if (!raw) return 'spot';
+  const has = (words) => words.some((w) => raw.includes(w));
+  if (has(['restaurant', 'cafe', 'café', 'coffee', 'bakery', 'bar', 'pub', 'bistro', 'diner', 'food', 'meal', 'dessert', 'ice cream', 'brunch', 'steak', 'sushi', 'ramen', 'pizza', 'kitchen', 'warung', 'eatery', '카페', '식당', '음식', '베이커리', '주점', '술집', '레스토랑', '분식', '치킨', '맛집'])) return 'food';
+  if (has(['lodging', 'hotel', 'resort', 'villa', 'hostel', 'guest house', 'guesthouse', 'motel', 'homestay', '숙소', '호텔', '리조트', '빌라', '게스트하우스'])) return 'stay';
+  if (has(['airport', 'train station', 'bus station', 'ferry', 'terminal', 'transit', '공항', '터미널', '기차역', '버스역', '선착장'])) return 'move';
+  if (has(['tourist attraction', 'museum', 'temple', 'beach', 'landmark', 'natural feature', 'monument', 'zoo', 'aquarium', 'park', '관광', '사원', '박물관', '해변', '공원', '유적'])) return 'spot';
+  if (has(['tour', 'adventure', 'sport', 'diving', 'snorkel', 'surf', 'spa', 'wellness', 'amusement', 'water park', 'experience', 'activity', '체험', '액티비티', '투어', '스쿠버', '스노클', '서핑'])) return 'activity';
+  return 'spot';
 }
 
 /** 핀 클릭 InfoWindow 내용: 한국어 이름, 메모, 「상세 보기」, 「구글 지도 열기」 */
@@ -703,11 +773,12 @@ export function destroyGoogleMap() {
     try { if (typeof ln.setMap === 'function') ln.setMap(null); } catch (e) { /* ignore */ }
   }
   if (gmapPreviewMarker) removeMarker(gmapPreviewMarker);
+  if (gmapSearchMarker) removeMarker(gmapSearchMarker);
   if (gmapInfoWindow && typeof gmapInfoWindow.close === 'function') {
     try { gmapInfoWindow.close(); } catch (e) { /* ignore */ }
   }
   gmap = null; gmapMountedEl = null; gmapMarkers = []; gmapPolylines = [];
-  gmapInfoWindow = null; gmapPreviewMarker = null; gmapCallbacks = {};
+  gmapInfoWindow = null; gmapPreviewMarker = null; gmapSearchMarker = null; gmapSearchInfo = null; gmapCallbacks = {};
 }
 
 function removeMarker(mk) {
@@ -726,7 +797,7 @@ function readLatLng(pos) {
   return { lat, lng };
 }
 
-function makeMarker(m, { draggable = false, preview = false, onClick = null } = {}) {
+function makeMarker(m, { draggable = false, preview = false, searchPreview = false, onClick = null } = {}) {
   const mapsApi = getMapsApi();
   if (!mapsApi) return null;
   // AdvancedMarkerElement 는 mapId 가 설정된 지도에서만 사용한다 — mapId 가 없으면 legacy Marker 로 그린다
@@ -738,7 +809,7 @@ function makeMarker(m, { draggable = false, preview = false, onClick = null } = 
   let el = null;
 
   if (AdvancedMarker) {
-    el = buildGooglePinContent({ ...m, preview });
+    el = buildGooglePinContent({ ...m, preview: preview && !searchPreview, searchPreview });
     mk = new AdvancedMarker({
       map: gmap,
       position,
@@ -759,17 +830,18 @@ function makeMarker(m, { draggable = false, preview = false, onClick = null } = 
         fillColor: m.color || '#64748B',
         fillOpacity: 1,
         strokeColor: '#ffffff',
-        strokeWeight: 2,
-        scale: m.small ? 11 : 14,
+        strokeWeight: searchPreview ? 3 : 2,
+        scale: searchPreview ? 16 : (m.small ? 11 : 14),
       },
       label: {
         text: String(m.label == null ? '' : m.label),
         color: '#ffffff',
-        fontSize: '12px',
+        fontSize: searchPreview ? '15px' : '12px',
         fontWeight: '700',
       },
     };
-    if (m.selected) opts.zIndex = 20;
+    if (searchPreview) opts.zIndex = 40;
+    else if (m.selected) opts.zIndex = 20;
     mk = new Marker(opts);
   }
   if (!mk) return null;
@@ -890,12 +962,33 @@ function openGoogleInfoWindow(marker, anchor) {
   }
 }
 
+/** v1.5.1: 검색 미리보기 핀의 InfoWindow 를 연다 (지도 위 핀을 다시 눌렀을 때도 같은 내용) */
+function openSearchInfoWindow(anchor) {
+  if (!gmapInfoWindow || !gmap || !gmapSearchInfo) return;
+  gmapInfoWindow.setContent(buildSearchInfoWindowHtml(gmapSearchInfo));
+  if (typeof gmapInfoWindow.open === 'function') {
+    try { gmapInfoWindow.open({ map: gmap, anchor }); } catch (e) {
+      try { gmapInfoWindow.open(gmap, anchor); } catch (err) { /* ignore */ }
+    }
+  }
+}
+
+/** 검색 미리보기 핀·InfoWindow 가 현재 지도에 그려져 있는가 (테스트·디버그용) */
+export function getGoogleMapSearchPreviewState() {
+  return {
+    hasMarker: !!gmapSearchMarker,
+    info: gmapSearchInfo ? { ...gmapSearchInfo } : null,
+  };
+}
+
 /**
- * Google 지도에 번호 핀·순서 Polyline·임시 핀을 그린다. 데이터 모양은 map.js 의 buildDayMapData 와 동일.
+ * Google 지도에 번호 핀·순서 Polyline·임시 핀·검색 미리보기 핀을 그린다. 데이터 모양은 map.js 의 buildDayMapData 와 동일.
  * markers: [{ stopId, lat, lng, label, color, title, name, timeText, memo, googleMapsURI, rating, userRatingCount, selected, small }]
  * lines:   [{ points:[[lat,lng],...], solid, color }]
+ * previewPin: 지도를 눌러 찍은 임시 핀(드래그 가능·호박색)
+ * searchPin:  v1.5.1 검색 결과 미리보기 핀(장미색·별도 관리) — panTo+줌, InfoWindow 자동 열기
  */
-export function renderGoogleMapItems({ markers = [], lines = [], previewPin = null, fit = true } = {}) {
+export function renderGoogleMapItems({ markers = [], lines = [], previewPin = null, searchPin = null, fit = true } = {}) {
   if (!gmap || !isGoogleMapsReady()) return;
   const mapsApi = getMapsApi();
   if (!mapsApi) return;
@@ -903,6 +996,8 @@ export function renderGoogleMapItems({ markers = [], lines = [], previewPin = nu
   for (const mk of gmapMarkers) removeMarker(mk);
   for (const ln of gmapPolylines) { try { if (typeof ln.setMap === 'function') ln.setMap(null); } catch (e) { /* ignore */ } }
   if (gmapPreviewMarker) { removeMarker(gmapPreviewMarker); gmapPreviewMarker = null; }
+  if (gmapSearchMarker) { removeMarker(gmapSearchMarker); gmapSearchMarker = null; }
+  gmapSearchInfo = null;
   if (gmapInfoWindow && typeof gmapInfoWindow.close === 'function') { try { gmapInfoWindow.close(); } catch (e) { /* ignore */ } }
   gmapMarkers = [];
   gmapPolylines = [];
@@ -951,6 +1046,35 @@ export function renderGoogleMapItems({ markers = [], lines = [], previewPin = nu
     }
   }
 
+  // v1.5.1: 검색 결과 미리보기 핀 — 번호 핀·임시 핀과 분리 관리. panTo + 적정 줌, InfoWindow 자동 열기.
+  if (searchPin && Number.isFinite(Number(searchPin.lat)) && Number.isFinite(Number(searchPin.lng))) {
+    const spLat = Number(searchPin.lat);
+    const spLng = Number(searchPin.lng);
+    gmapSearchInfo = { ...searchPin, lat: spLat, lng: spLng };
+    const sm = makeMarker({
+      lat: spLat, lng: spLng,
+      label: searchPin.label || '📍',
+      color: searchPin.color || '#E11D48',
+      title: searchPin.title || searchPin.name || '검색한 장소',
+      name: searchPin.name || searchPin.title || '',
+    }, {
+      preview: true,
+      searchPreview: true,
+      onClick: () => openSearchInfoWindow(sm),
+    });
+    if (sm) {
+      gmapSearchMarker = sm;
+      if (searchPin.focus !== false) {
+        const zoom = Number.isFinite(Number(searchPin.zoom)) ? Math.max(10, Math.min(20, Number(searchPin.zoom))) : 16;
+        try {
+          if (typeof gmap.panTo === 'function') gmap.panTo({ lat: spLat, lng: spLng });
+          if (typeof gmap.setZoom === 'function') gmap.setZoom(zoom);
+        } catch (e) { /* ignore */ }
+      }
+      if (searchPin.openInfo !== false) openSearchInfoWindow(sm);
+    }
+  }
+
   // 임시 핀 (드래그 가능)
   if (previewPin && Number.isFinite(previewPin.lat) && Number.isFinite(previewPin.lng)) {
     const pm = makeMarker(
@@ -974,7 +1098,7 @@ export function renderGoogleMapItems({ markers = [], lines = [], previewPin = nu
     }
   }
 
-  if (fit && bounds.length) {
+  if (fit && bounds.length && !gmapSearchMarker) {
     if (bounds.length === 1) {
       if (typeof gmap.setCenter === 'function') gmap.setCenter(bounds[0]);
       if (typeof gmap.setZoom === 'function') gmap.setZoom(16);
