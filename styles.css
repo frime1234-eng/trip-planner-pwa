@@ -647,9 +647,8 @@ table.data td.num, table.data th.num { text-align: right; font-variant-numeric: 
 .toast.toast-danger { background: #991b1b; }
 .toast.toast-ok { background: #065f46; }
 
-/* ---------- Leaflet 핀 ---------- */
+/* ---------- 지도 번호 핀 (Google Maps AdvancedMarkerElement 공용) ---------- */
 
-.tp-pin-wrap { background: transparent !important; border: none !important; }
 .tp-pin {
   width: 30px; height: 30px; border-radius: 50%; color: #fff; font-weight: 800; font-size: 13px;
   display: flex; align-items: center; justify-content: center;
@@ -660,8 +659,6 @@ table.data td.num, table.data th.num { text-align: right; font-variant-numeric: 
 .tp-pin.is-selected { outline: 3px solid rgba(20, 184, 166, .55); transform: scale(1.12); }
 .tp-pin.is-preview { width: 34px; height: 34px; background: #f59e0b; font-size: 17px; border-style: dashed; animation: tp-pulse 1.4s ease-in-out infinite; }
 @keyframes tp-pulse { 0%, 100% { box-shadow: 0 0 0 0 rgba(245, 158, 11, .55); } 50% { box-shadow: 0 0 0 10px rgba(245, 158, 11, 0); } }
-.leaflet-container { font: inherit; background: var(--surface-3); }
-.leaflet-control-attribution { font-size: 10px; }
 
 /* ---------- 인쇄 문서 (.print-doc) — 화면 미리보기 + @media print 공용 ---------- */
 

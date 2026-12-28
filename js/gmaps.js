@@ -1,9 +1,11 @@
 // js/gmaps.js — Google Maps JavaScript API(한국어·region=KR) 동적 로더 + 지도/번호 핀/동선/InfoWindow
 //                + Places API (New) 2단계 비용 절감형 검색(Text Search → 클릭 시 Place Details)
 //
-// 정책
+// 정책 (v1.5.0 — Google Maps 한국어 전용 · Leaflet/OpenStreetMap 제거)
+//  · 로더는 공식 callback=__tpGmapsInit 방식(loading=async 미사용): 콜백이 호출되면
+//    window.google.maps.Map 이 초기화 완료된 상태이므로 importLibrary('maps') 를 기다리지 않는다.
 //  · 키가 없거나 로드·인증(gm_authFailure) 실패 시 예외를 밖으로 던지지 않고 결과로 알려 준다 →
-//    app.js 가 무료 Leaflet(OpenStreetMap) 지도로 깔끔하게 폴백하고 토스트/배너를 띄운다.
+//    app.js 가 정확한 이유(code)를 보여 주고 오프라인 순서도(SVG) + 「🔄 Google 지도 다시 연결」로 대체한다.
 //  · 지도 스크립트는 중복 로드하지 않는다(같은 키로 로딩 중이면 같은 Promise 재사용).
 //  · Places API (New) 는 2단계:
 //      1) Text Search(검색 버튼/Enter 로만): 가벼운 필드만 요청(displayName·formattedAddress·location·
@@ -55,10 +57,15 @@ export const PLACES_DETAIL_FIELDS = Object.freeze([
 ]);
 export const PLACES_DETAIL_FIELD_MASK = PLACES_DETAIL_FIELDS.join(',');
 
+export const GOOGLE_MAPS_INIT_CALLBACK = '__tpGmapsInit';
 export const GOOGLE_AUTH_FAILURE_MESSAGE =
-  'Google Maps 키 인증에 실패했어요. 키의 웹사이트 제한(https://frime1234-eng.github.io/*)과 결제 계정 등록을 확인하세요. 지금은 무료 OpenStreetMap 지도로 표시합니다.';
+  'Google Maps 키 인증에 실패했어요. 키의 웹사이트 제한(https://frime1234-eng.github.io/*)과 결제 계정 등록을 확인하세요. 지금은 오프라인 순서도로 표시합니다.';
 export const GOOGLE_LOAD_ERROR_MESSAGE =
-  'Google Maps를 불러오지 못했어요. 네트워크를 확인하거나 잠시 뒤 다시 시도하세요. 지금은 무료 OpenStreetMap 지도를 사용합니다.';
+  'Google Maps를 불러오지 못했어요. 네트워크를 확인하거나 잠시 뒤 「🔄 Google 지도 다시 연결」을 누르세요. 지금은 오프라인 순서도로 표시합니다.';
+export const GOOGLE_TIMEOUT_MESSAGE =
+  'Google Maps 응답이 없어 시간 초과했어요. 잠시 뒤 「🔄 Google 지도 다시 연결」을 눌러 다시 시도하세요. 지금은 오프라인 순서도로 표시합니다.';
+export const GOOGLE_CALLBACK_MISSING_MESSAGE =
+  'Google Maps 초기화 콜백(__tpGmapsInit)이 호출되지 않았어요. 잠시 뒤 「🔄 Google 지도 다시 연결」을 눌러 다시 시도하세요. 지금은 오프라인 순서도로 표시합니다.';
 
 const GOOGLE_SEARCH_CACHE_KEY = 'trip_google_places_search_cache_v1';
 const GOOGLE_DETAIL_CACHE_KEY = 'trip_google_place_details_cache_v1';
@@ -105,19 +112,19 @@ export function clearGooglePlacesCache() {
 // ---------- 1) 스크립트 URL · 동적 로더 ----------
 
 /**
- * Google Maps JavaScript API 로더 URL.
- * 예: https://maps.googleapis.com/maps/api/js?key=...&language=ko&region=KR&loading=async&v=weekly
+ * Google Maps JavaScript API 로더 URL (공식 callback 방식 · loading=async 미사용).
+ * 예: https://maps.googleapis.com/maps/api/js?key=...&language=ko&region=KR&callback=__tpGmapsInit&v=weekly
+ * callback 옵션을 null/false 로 주면 callback 파라미터 없이 만든다.
  * (키는 파라미터로만 전달하며 로그·문자열 메시지에 남기지 않는다)
  */
-export function buildGoogleMapsScriptUrl(apiKey, { language, region, callback } = {}) {
+export function buildGoogleMapsScriptUrl(apiKey, { language, region, callback = GOOGLE_MAPS_INIT_CALLBACK } = {}) {
   const key = String(apiKey || '').trim();
   const params = new URLSearchParams();
   params.set('key', key);
   params.set('language', language || MAPS_CONFIG.language || 'ko');
   params.set('region', region || MAPS_CONFIG.region || 'KR');
-  params.set('loading', 'async');
+  if (callback) params.set('callback', String(callback));
   params.set('v', 'weekly');
-  if (callback) params.set('callback', callback);
   return `${GOOGLE_MAPS_SCRIPT_BASE}?${params.toString()}`;
 }
 
@@ -133,6 +140,11 @@ function removeScriptEl() {
   if (typeof document === 'undefined') return;
   const el = document.getElementById(GOOGLE_MAPS_SCRIPT_ID);
   if (el && el.parentNode) el.parentNode.removeChild(el);
+}
+
+function removeInitCallback() {
+  if (typeof window === 'undefined') return;
+  try { delete window[GOOGLE_MAPS_INIT_CALLBACK]; } catch (e) { try { window[GOOGLE_MAPS_INIT_CALLBACK] = undefined; } catch (e2) { /* ignore */ } }
 }
 
 function emitLateFailure(message, code) {
@@ -153,6 +165,7 @@ export function handleGoogleAuthFailure() {
   loaderState = { key, status: 'error', error: message, code: 'auth-failure' };
   loadPromise = null;
   removeScriptEl();
+  removeInitCallback();
   if (hadPending) {
     const finish = finishPending;
     finishPending = null;
@@ -184,7 +197,7 @@ export function isGoogleMapsReady() {
     && loaderState.status === 'ready';
 }
 
-const LIBRARY_IMPORT_TIMEOUT_MS = 4500;
+const LIBRARY_IMPORT_TIMEOUT_MS = 1500;
 
 /** importLibrary(name) 을 시간 제한과 함께 호출 — 실패·지연·미지원이면 null 을 돌려준다(예외 없음) */
 function importLibrarySafe(g, name, timeoutMs = LIBRARY_IMPORT_TIMEOUT_MS) {
@@ -203,33 +216,27 @@ function importLibrarySafe(g, name, timeoutMs = LIBRARY_IMPORT_TIMEOUT_MS) {
   }
 }
 
+/** 전역 window.google.maps.Map 이 준비됐는가 (callback 호출 직후의 결정론적 기준) */
+function hasMapsGlobal() {
+  return typeof window !== 'undefined' && !!window.google && !!window.google.maps
+    && typeof window.google.maps.Map === 'function';
+}
+
 /**
- * v1.4.4: loading=async 환경에서 importLibrary('maps') 가 실패·지연돼도
- * window.google.maps.Map 이 이미 있어 지도를 만들 수 있으면 정상 통과시킨다.
- * (maps 모듈·전역 어느 쪽에도 Map 생성자가 없을 때만 실패로 처리)
+ * v1.5.0: callback=__tpGmapsInit 이 호출되면 Google 이 window.google.maps.Map 을
+ * 100% 초기화 완료한 상태다. importLibrary('maps') 를 기다리지 않고 전역 google.maps 를 바로 쓴다.
+ * (mapId 로 AdvancedMarkerElement 가 필요할 때만 marker 라이브러리를 짧게 확인 — 실패해도 지도는 동작)
  */
 async function waitForLibraries() {
-  const g = window.google;
+  const g = typeof window !== 'undefined' ? window.google : null;
   if (!g || !g.maps) throw new Error('maps-missing');
-  const globalMap = () => (g.maps && typeof g.maps.Map === 'function' ? g.maps.Map : null);
-  let mapsLib = null;
+  if (typeof g.maps.Map !== 'function') throw new Error('maps-library-missing');
   let markerLib = null;
-  if (typeof g.maps.importLibrary === 'function') {
-    if (!globalMap()) {
-      mapsLib = await importLibrarySafe(g, 'maps');
-      if (!(mapsLib && typeof mapsLib.Map === 'function') && !globalMap()) {
-        // 첫 호출이 일시적으로 실패·지연된 경우를 위해 한 번 더 시도
-        mapsLib = await importLibrarySafe(g, 'maps');
-      }
-    }
-    const haveMaps = (mapsLib && typeof mapsLib.Map === 'function') || !!globalMap();
-    if (haveMaps) markerLib = await importLibrarySafe(g, 'marker', 2000);
+  if (getConfiguredMapId() && typeof g.maps.importLibrary === 'function') {
+    markerLib = await importLibrarySafe(g, 'marker');
   }
-  const MapCtor = (mapsLib && mapsLib.Map) || globalMap();
-  if (typeof MapCtor !== 'function') throw new Error('maps-library-missing');
-  // 모듈에 Map 이 있으면 모듈을, 없고 전역에만 있으면 전역 google.maps 를 maps 로 쓴다
-  const maps = (mapsLib && typeof mapsLib.Map === 'function') ? mapsLib : g.maps;
-  return { maps, marker: markerLib };
+  libraryState = { maps: g.maps, marker: markerLib };
+  return libraryState;
 }
 
 /**
@@ -260,6 +267,7 @@ export function loadGoogleMaps(apiKey, options = {}) {
 
   // 같은 키의 이전 스크립트/실패 흔적 정리
   removeScriptEl();
+  removeInitCallback();
   if (window.google && loaderState.key && loaderState.key !== key) {
     try { delete window.google; } catch (e) { window.google = undefined; }
   }
@@ -268,15 +276,19 @@ export function loadGoogleMaps(apiKey, options = {}) {
 
   loaderState = { key, status: 'loading', error: '', code: '' };
   const timeoutMs = Math.max(1000, Number(options.timeoutMs) || 12000);
+  const callbackMissingMs = Math.max(200, Math.min(Number(options.callbackTimeoutMs) || 6000, timeoutMs));
 
   const promise = new Promise((resolve) => {
     let settled = false;
+    let callbackTimer = null;
     const mySeq = ++loadSeq;
     const done = (result) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
+      if (callbackTimer) clearTimeout(callbackTimer);
       if (finishPending === done) finishPending = null;
+      if (typeof window !== 'undefined' && window[GOOGLE_MAPS_INIT_CALLBACK] === onInit) removeInitCallback();
       if (mySeq !== loadSeq) {
         // 그사이 resetGoogleMapsLoader() 또는 새 키 로드가 시작됨 — 지난 요청 결과로 현재 상태를 덮지 않는다
         resolve({ ok: false, code: 'superseded', error: '' });
@@ -291,10 +303,27 @@ export function loadGoogleMaps(apiKey, options = {}) {
       }
       resolve(result);
     };
+
+    // Google 스크립트가 초기화를 끝내면 callback=__tpGmapsInit 으로 이 함수를 호출한다.
+    const onInit = async () => {
+      if (settled) return;
+      if (authFailedFor === key) return done({ ok: false, code: 'auth-failure', error: GOOGLE_AUTH_FAILURE_MESSAGE });
+      try {
+        const libs = await waitForLibraries();
+        if (authFailedFor === key) return done({ ok: false, code: 'auth-failure', error: GOOGLE_AUTH_FAILURE_MESSAGE });
+        if (!(libs && libs.maps && typeof libs.maps.Map === 'function')) throw new Error('maps-library-missing');
+        libraryState = libs;
+        done({ ok: true });
+      } catch (e) {
+        done({ ok: false, code: 'load-error', error: GOOGLE_LOAD_ERROR_MESSAGE });
+      }
+    };
+
     const timer = setTimeout(() => {
-      done({ ok: false, code: 'timeout', error: 'Google Maps 응답이 없어 시간 초과했어요. 무료 OpenStreetMap 지도로 표시합니다.' });
+      done({ ok: false, code: 'timeout', error: GOOGLE_TIMEOUT_MESSAGE });
     }, timeoutMs);
     finishPending = done;
+    window[GOOGLE_MAPS_INIT_CALLBACK] = onInit;
 
     const script = document.createElement('script');
     script.id = GOOGLE_MAPS_SCRIPT_ID;
@@ -302,19 +331,17 @@ export function loadGoogleMaps(apiKey, options = {}) {
     script.defer = true;
     script.setAttribute('data-provider', 'google-maps-ko');
     script.src = buildGoogleMapsScriptUrl(key, { language: options.language, region: options.region });
-    script.onload = async () => {
+    script.onload = () => {
+      if (settled) return;
       if (authFailedFor === key) return done({ ok: false, code: 'auth-failure', error: GOOGLE_AUTH_FAILURE_MESSAGE });
-      try {
-        const libs = await waitForLibraries();
-        if (authFailedFor === key) return done({ ok: false, code: 'auth-failure', error: GOOGLE_AUTH_FAILURE_MESSAGE });
-        const mapCtorReady = (libs && libs.maps && typeof libs.maps.Map === 'function')
-          || (window.google && window.google.maps && typeof window.google.maps.Map === 'function');
-        if (!mapCtorReady) throw new Error('maps-library-missing');
-        libraryState = libs || { maps: window.google.maps, marker: null };
-        done({ ok: true });
-      } catch (e) {
-        done({ ok: false, code: 'load-error', error: GOOGLE_LOAD_ERROR_MESSAGE });
-      }
+      // Google 은 스크립트 평가 중에 callback(__tpGmapsInit)을 호출한다 — 이미 지도 API 가 준비됐으면 바로 완료.
+      if (hasMapsGlobal()) { onInit(); return; }
+      // 스크립트는 로드됐지만 아직 콜백이 오지 않았다 — 잠깐 기다린 뒤 callback-missing 으로 알린다.
+      callbackTimer = setTimeout(() => {
+        if (settled) return;
+        if (hasMapsGlobal()) { onInit(); return; }
+        done({ ok: false, code: 'callback-missing', error: GOOGLE_CALLBACK_MISSING_MESSAGE });
+      }, callbackMissingMs);
     };
     script.onerror = () => done({ ok: false, code: 'network-error', error: GOOGLE_LOAD_ERROR_MESSAGE });
     (document.head || document.documentElement).appendChild(script);
@@ -328,6 +355,7 @@ export function loadGoogleMaps(apiKey, options = {}) {
 export function resetGoogleMapsLoader() {
   loadSeq += 1; // 진행 중이던 로드의 늦은 완료 무시
   removeScriptEl();
+  removeInitCallback();
   loaderState = { key: '', status: 'idle', error: '', code: '' };
   loadPromise = null;
   authFailedFor = '';
@@ -472,7 +500,8 @@ function friendlyPlacesError(status, data) {
 }
 
 /**
- * 1단계 검색 — Text Search (New). 실패하면 ok:false 를 돌려주고 app.js 가 Nominatim 으로 폴백한다.
+ * 1단계 검색 — Text Search (New). 실패하면 ok:false 와 정확한 오류를 돌려주고, app.js 가
+ * 오류 메시지와 「Google 지도에서 직접 검색」 링크를 보여 준다.
  * @returns {Promise<{ok:boolean, results?:Array, cached?:boolean, error?:string, provider?:string}>}
  */
 export async function searchPlacesGoogle(query, { apiKey, language, region, maxResults = 5, fetchImpl } = {}) {
@@ -628,7 +657,7 @@ function getLegacyMarkerCtor() {
   return null;
 }
 
-/** Google 지도 핀 DOM (번호·카테고리 색 유지 — Leaflet .tp-pin 스타일 재사용) */
+/** Google 지도 핀 DOM (번호·카테고리 색 유지 — .tp-pin 스타일) */
 export function buildGooglePinContent(marker = {}) {
   if (typeof document === 'undefined') return null;
   const el = document.createElement('div');
@@ -862,7 +891,7 @@ function openGoogleInfoWindow(marker, anchor) {
 }
 
 /**
- * Google 지도에 번호 핀·순서 Polyline·임시 핀을 그린다. 데이터 모양은 Leaflet(map.js)과 동일.
+ * Google 지도에 번호 핀·순서 Polyline·임시 핀을 그린다. 데이터 모양은 map.js 의 buildDayMapData 와 동일.
  * markers: [{ stopId, lat, lng, label, color, title, name, timeText, memo, googleMapsURI, rating, userRatingCount, selected, small }]
  * lines:   [{ points:[[lat,lng],...], solid, color }]
  */
@@ -955,7 +984,7 @@ export function renderGoogleMapItems({ markers = [], lines = [], previewPin = nu
         const b = new LatLngBounds();
         for (const p of bounds) b.extend(p);
         gmap.fitBounds(b, { top: 36, right: 36, bottom: 36, left: 36 });
-        // fitBounds 뒤 최대 확대를 Leaflet 과 맞춘다(maxZoom 16)
+        // fitBounds 뒤 최대 확대를 16 으로 제한한다(maxZoom 16)
         try {
           const mapsEvent = mapsApi.event || (window.google && window.google.maps && window.google.maps.event);
           if (mapsEvent && typeof mapsEvent.addListenerOnce === 'function') {

@@ -1,19 +1,17 @@
-// js/map.js — Leaflet 지도 · Nominatim(버튼/Enter식 검색) · OSRM(차량 전용) · 오프라인 순서도
+// js/map.js — 지도 보조 유틸 · OSRM(차량 전용) · 오프라인 순서도(SVG) · 링크/좌표 파서
 //
-// 정책 (DEV_PLAN v1.1 §2.2)
-//  · OSM 타일: 온라인 전용, 출처 표시, 일괄 다운로드 없음 (오프라인은 배경 없는 순서도)
-//  · Nominatim: 검색 버튼/Enter 로만 조회 (입력 중 자동완성·디바운스 호출 금지), 초당 1회 제한 가드,
-//               결과 캐시, 개인 주소·예약정보 전송 금지
+// v1.5.0: Leaflet 지도 컨트롤러와 Nominatim 검색은 제거했다. 지도 표시는 js/gmaps.js 의
+//         Google Maps 한국어(callback 로더) 단일 엔진이 담당하고, 오프라인·연결 실패 시에는
+//         이 파일의 배경 없는 순서도(SVG)를 보여 준다.
+//
+// 정책
 //  · OSRM: driving 프로필만, 수동 버튼 조회 + 캐시. 차량 값을 도보·셔틀·대중교통에 재사용 금지
 //  · 지도 단축 링크·화면 중심 좌표는 "임시 핀"으로만 보여 주고 사용자가 확인해야 추가
+//  · 순서도는 일정·주소·좌표만으로 그린다(외부 타일·네트워크 없음)
 
-import {
-  CATS, LEG_MODES, NOMINATIM_ENDPOINT, OSRM_ENDPOINT,
-  NOMINATIM_MIN_INTERVAL_MS, OSRM_MIN_INTERVAL_MS,
-} from './schema.js';
+import { CATS, LEG_MODES, OSRM_ENDPOINT, OSRM_MIN_INTERVAL_MS } from './schema.js';
 import { haversineMeters, formatDistance, formatDuration, formatTimeParts } from './time.js';
 
-const NOM_CACHE_KEY = 'trip_nominatim_cache_v1';
 const OSRM_CACHE_KEY = 'trip_osrm_cache_v1';
 const memCache = new Map();
 
@@ -40,71 +38,15 @@ function writeCache(key, obj) {
   } catch (e) { /* 저장 공간 부족·프라이빗 모드 무시 */ }
 }
 
-export function clearSearchCache() {
-  memCache.delete(NOM_CACHE_KEY);
-  try { if (typeof localStorage !== 'undefined') localStorage.removeItem(NOM_CACHE_KEY); } catch (e) { /* ignore */ }
-}
+// ---------- 속도 제한 가드 (OSRM 1초에 1회) ----------
 
-// ---------- 속도 제한 가드 (1초에 1회) ----------
-
-let lastNominatimAt = 0;
 let lastOsrmAt = 0;
-let nominatimChain = Promise.resolve();
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
-async function waitSlot(kind) {
-  const now = Date.now();
-  if (kind === 'nominatim') {
-    const wait = Math.max(0, lastNominatimAt + NOMINATIM_MIN_INTERVAL_MS - now);
-    if (wait > 0) await sleep(wait);
-    lastNominatimAt = Date.now();
-  } else {
-    const wait = Math.max(0, lastOsrmAt + OSRM_MIN_INTERVAL_MS - now);
-    if (wait > 0) await sleep(wait);
-    lastOsrmAt = Date.now();
-  }
-}
-
-// ---------- Nominatim 검색 (버튼/Enter 전용) ----------
-
-/**
- * @param {string} query
- * @returns {Promise<{ok:boolean, results?:Array, cached?:boolean, error?:string}>}
- */
-export function searchPlaces(query) {
-  const q = String(query || '').trim();
-  if (q.length < 2) return Promise.resolve({ ok: false, error: '검색어를 2자 이상 입력하세요.', results: [] });
-  const cache = readCache(NOM_CACHE_KEY);
-  const key = q.toLowerCase().replace(/\s+/g, ' ');
-  if (cache[key]) return Promise.resolve({ ok: true, results: cache[key], cached: true });
-
-  // 연속 조회 방지: 체인으로 직렬화 + 초당 1회 간격
-  const run = nominatimChain.then(async () => {
-    await waitSlot('nominatim');
-    const url = `${NOMINATIM_ENDPOINT}?format=jsonv2&q=${encodeURIComponent(q)}&limit=5&addressdetails=0&accept-language=ko`;
-    try {
-      const res = await fetch(url, { headers: { Accept: 'application/json' } });
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const data = await res.json();
-      const results = (Array.isArray(data) ? data : []).map((r) => ({
-        placeId: r.place_id,
-        name: r.name || String(r.display_name || '').split(',')[0] || q,
-        displayName: r.display_name || '',
-        lat: Number(r.lat),
-        lng: Number(r.lon),
-        type: r.type || '',
-        category: r.category || '',
-      })).filter((r) => Number.isFinite(r.lat) && Number.isFinite(r.lng));
-      const c = readCache(NOM_CACHE_KEY);
-      c[key] = results;
-      writeCache(NOM_CACHE_KEY, c);
-      return { ok: true, results, cached: false };
-    } catch (e) {
-      return { ok: false, error: `검색 실패: ${e.message || e} — 지도에서 핀 찍기, 좌표 직접 입력, 구글 맵스 링크 붙여넣기로 등록할 수 있어요.`, results: [] };
-    }
-  });
-  nominatimChain = run.catch(() => {});
-  return run;
+async function waitSlot() {
+  const wait = Math.max(0, lastOsrmAt + OSRM_MIN_INTERVAL_MS - Date.now());
+  if (wait > 0) await sleep(wait);
+  lastOsrmAt = Date.now();
 }
 
 // ---------- OSRM (driving 전용, 수동 조회 + 캐시) ----------
@@ -124,7 +66,7 @@ export async function queryOSRM(from, to) {
   const cache = readCache(OSRM_CACHE_KEY);
   const key = osrmCacheKey(from, to);
   if (cache[key]) return { ok: true, cached: true, ...cache[key] };
-  await waitSlot('osrm');
+  await waitSlot();
   const url = `${OSRM_ENDPOINT}/${from.lng},${from.lat};${to.lng},${to.lat}?overview=full&geometries=geojson&steps=false`;
   try {
     const res = await fetch(url, { headers: { Accept: 'application/json' } });
@@ -200,130 +142,6 @@ export function googleMapsDirectionsUrl(to, from = null, mode = 'driving') {
   return url;
 }
 
-// ---------- Leaflet 지도 컨트롤러 ----------
-
-let map = null;
-let mountedEl = null;
-let tileLayer = null;
-let markerLayer = null;
-let lineLayer = null;
-let previewMarker = null;
-let callbacks = {};
-let tileStats = { loaded: 0, errors: 0 };
-
-export function isLeafletAvailable() {
-  return typeof window !== 'undefined' && !!window.L;
-}
-
-export function isMountedOn(el) {
-  return !!map && mountedEl === el;
-}
-
-export function destroyMap() {
-  if (map) {
-    try { map.remove(); } catch (e) { /* ignore */ }
-  }
-  map = null; mountedEl = null; tileLayer = null; markerLayer = null; lineLayer = null; previewMarker = null;
-}
-
-/**
- * 지도 생성. el 은 매 렌더마다 새로 만들어질 수 있으므로 isMountedOn(el) 로 확인 후 재사용.
- */
-export function mountMap(el, cbs = {}) {
-  if (!isLeafletAvailable()) return false;
-  destroyMap();
-  const L = window.L;
-  callbacks = cbs || {};
-  map = L.map(el, {
-    zoomControl: true,
-    attributionControl: true,
-    tap: true,
-  }).setView([-8.55, 115.3], 9);
-  tileStats = { loaded: 0, errors: 0 };
-  tileLayer = L.tileLayer('https://tile.openstreetmap.org/{z}/{x}/{y}.png', {
-    maxZoom: 19,
-    attribution: '&copy; <a href="https://www.openstreetmap.org/copyright" target="_blank" rel="noopener">OpenStreetMap</a> contributors',
-    crossOrigin: true,
-  });
-  tileLayer.on('tileload', () => { tileStats.loaded += 1; });
-  tileLayer.on('tileerror', () => {
-    tileStats.errors += 1;
-    if (tileStats.loaded === 0 && tileStats.errors >= 3 && typeof callbacks.onTilesFail === 'function') callbacks.onTilesFail();
-  });
-  tileLayer.addTo(map);
-  markerLayer = L.layerGroup().addTo(map);
-  lineLayer = L.layerGroup().addTo(map);
-  map.on('click', (e) => {
-    if (typeof callbacks.onMapClick === 'function') callbacks.onMapClick({ lat: Number(e.latlng.lat.toFixed(6)), lng: Number(e.latlng.lng.toFixed(6)) });
-  });
-  mountedEl = el;
-  return true;
-}
-
-/** 현재 지도 인스턴스에 핀·동선·임시 핀을 그린다 */
-export function renderMapItems({ markers = [], lines = [], previewPin = null, fit = true, fitKey = '' }) {
-  if (!map || !window.L) return;
-  const L = window.L;
-  markerLayer.clearLayers();
-  lineLayer.clearLayers();
-  const bounds = [];
-
-  for (const ln of lines) {
-    if (!ln.points || ln.points.length < 2) continue;
-    const line = L.polyline(ln.points, {
-      color: ln.color || '#64748B',
-      weight: ln.solid ? 4 : 2,
-      opacity: ln.solid ? 0.85 : 0.8,
-      dashArray: ln.solid ? null : '6 8',
-      lineCap: 'round',
-    });
-    if (ln.tooltip) line.bindTooltip(ln.tooltip, { sticky: true });
-    line.addTo(lineLayer);
-  }
-
-  for (const m of markers) {
-    const color = m.color || '#64748B';
-    const html = `<div class="tp-pin${m.selected ? ' is-selected' : ''}${m.small ? ' is-small' : ''}" style="background:${color}">${esc(m.label)}</div>`;
-    const icon = L.divIcon({ className: 'tp-pin-wrap', html, iconSize: m.small ? [24, 24] : [30, 30], iconAnchor: [m.small ? 12 : 15, m.small ? 12 : 15] });
-    const mk = L.marker([m.lat, m.lng], { icon, keyboard: false, title: m.title || '' });
-    if (m.title) mk.bindTooltip(esc(m.title), { direction: 'top', offset: [0, -12] });
-    if (m.stopId && typeof callbacks.onMarkerClick === 'function') mk.on('click', () => callbacks.onMarkerClick(m.stopId));
-    mk.addTo(markerLayer);
-    bounds.push([m.lat, m.lng]);
-  }
-
-  if (previewMarker) { try { previewMarker.remove(); } catch (e) { /* ignore */ } previewMarker = null; }
-  if (previewPin && Number.isFinite(previewPin.lat) && Number.isFinite(previewPin.lng)) {
-    const html = `<div class="tp-pin is-preview">${esc(previewPin.label || '?')}</div>`;
-    const icon = L.divIcon({ className: 'tp-pin-wrap', html, iconSize: [34, 34], iconAnchor: [17, 17] });
-    previewMarker = L.marker([previewPin.lat, previewPin.lng], { icon, draggable: true, keyboard: false, title: previewPin.title || '임시 핀' }).addTo(map);
-    previewMarker.bindTooltip(esc(previewPin.title || '임시 핀 — 확인 후 추가하세요'), { direction: 'top', offset: [0, -14] });
-    if (typeof callbacks.onPreviewDrag === 'function') {
-      previewMarker.on('dragend', (e) => {
-        const p = e.target.getLatLng();
-        callbacks.onPreviewDrag({ lat: Number(p.lat.toFixed(6)), lng: Number(p.lng.toFixed(6)) });
-      });
-    }
-    if (fit) bounds.push([previewPin.lat, previewPin.lng]);
-    else map.panTo([previewPin.lat, previewPin.lng]);
-  }
-
-  if (fit && bounds.length) {
-    map.fitBounds(bounds, { padding: [36, 36], maxZoom: 16 });
-  }
-  // 컨테이너 크기 재계산 (탭 전환·모바일 펼침 대응)
-  setTimeout(() => { if (map) { try { map.invalidateSize(); } catch (e) { /* ignore */ } } }, 60);
-}
-
-export function panToPreview(lat, lng) {
-  if (map) map.setView([lat, lng], Math.max(map.getZoom(), 15));
-}
-
-/** 모바일 전체 화면 지도 — 해당 좌표로 이동 */
-export function focusLatLng(lat, lng) {
-  if (map && Number.isFinite(lat) && Number.isFinite(lng)) map.setView([lat, lng], Math.max(map.getZoom(), 15));
-}
-
 /** 경로 조회 결과(도로 경로)인가 — 실선 폴리라인·도로 거리 표시에 사용 */
 export function isRouteLeg(leg) {
   if (!leg) return false;
@@ -331,10 +149,6 @@ export function isRouteLeg(leg) {
   if (src !== 'osrm-driving' && src !== 'google-directions') return false;
   if (src === 'osrm-driving' && (leg.mode || 'car') !== 'car') return false;
   return Array.isArray(leg.geometry) && leg.geometry.length > 1;
-}
-
-export function tileStatus() {
-  return { ...tileStats };
 }
 
 // ---------- 오프라인 순서도 (배경지도 없음) ----------
@@ -395,7 +209,7 @@ export function buildDayMapData(store, dayId, variantId, itinerary, selectedStop
     markers.push({
       stopId: s.id, lat: s.lat, lng: s.lng, label: r.number, color: cat.color,
       title: `${r.number}. ${s.title}${s.startTime ? ` · ${s.startTime}` : ''}`, selected: s.id === selectedStopId,
-      // Google Maps InfoWindow(한국어 이름·메모·상세 보기·구글 지도 열기)용 — Leaflet 에서는 무시됨
+      // Google Maps InfoWindow(한국어 이름·메모·상세 보기·구글 지도 열기)용
       name: s.title, timeText: s.startTime || '', memo: s.memo || '',
       googleMapsURI: s.googleMapsURI || '',
       rating: s.googleRating != null ? Number(s.googleRating) : null,

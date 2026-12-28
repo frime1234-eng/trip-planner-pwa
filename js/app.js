@@ -4,7 +4,6 @@
 import {
   APP_VERSION, SCHEMA_VERSION, CATS, CAT_ORDER, LEG_MODES, BOOKING_STATUS, CURRENCIES,
   CURRENCY_SYMBOL, CHECK_GROUPS, EXPENSE_CATS, EDITABLE_ROLES, DEFAULT_ROUNDING_RULE,
-  SEARCH_LIMITATION_NOTICE,
 } from './schema.js';
 import {
   parseTime, isValidTime, formatTimeParts, formatTimeWithDay, formatDuration, formatDistance,
@@ -56,9 +55,8 @@ const ui = {
   theme: 'auto',
   pinMode: false,
   previewPin: null,
-  tileWarning: false,
-  search: { query: '', results: [], error: '', loading: false, open: false, cached: false, provider: 'openstreetmap', note: '' },
-  mapEngine: { active: 'leaflet', status: 'idle', error: '', code: '' }, // 'leaflet' | 'google' · idle/loading/ready/error
+  search: { query: '', results: [], error: '', loading: false, open: false, cached: false, provider: 'google', note: '' },
+  mapEngine: { active: 'google', status: 'idle', error: '', code: '' }, // Google Maps 한국어 단일 엔진 · idle/loading/ready/error
   exportOpts: { includeMemos: false, includeBookingRef: false, includePhotos: false },
   printOpts: { mode: 'all', dayId: null, includeMemos: false, includeBookingRef: false },
   aiText: '',
@@ -147,46 +145,30 @@ function telHref(phone) {
   return digits ? `tel:${digits}` : '';
 }
 
-// ---------- 지도 엔진 (Google Maps 한국어 ↔ 무료 Leaflet 폴백) ----------
+// ---------- 지도 엔진 (Google Maps 한국어 단일 엔진 · 연결 실패/오프라인 시 오프라인 순서도) ----------
 
-let activeMapEngine = null; // 'leaflet' | 'google' | null (현재 캠버스에 마운트된 엔진)
 let mapLoadSeq = 0;         // Google Maps 로드 세대 번호 — 늦게 도착한 이전 결과 무시용
 const MAP_LOADING_TEXT = 'Google Maps 한국어 지도를 불러오는 중…';
+const MAP_NO_KEY_MESSAGE = 'Google Maps API 키가 설정되지 않았어요. 오프라인 순서도로 표시합니다.';
+const MAP_OFFLINE_MESSAGE = '오프라인 상태예요. 오프라인 순서도로 표시합니다. 온라인이 되면 Google 지도에 다시 연결합니다.';
+const MAP_LOAD_FALLBACK_MESSAGE = 'Google Maps를 불러오지 못했어요. 지금은 오프라인 순서도로 표시합니다.';
+const MAP_MOUNT_FALLBACK_MESSAGE = 'Google 지도를 표시하지 못했어요. 오프라인 순서도로 표시합니다.';
 
-/** 지금 실제로 사용 가능한 Google 지도인가 (키 있음 + 온라인 + 로드 성공 + 인증 오류 없음) */
+/** 지금 실제로 사용 가능한 Google 지도인가 (키 있음 + 로드 성공 + 인증 오류 없음) */
 function hasGoogleMapActive() {
-  return ui.mapEngine.active === 'google'
-    && ui.mapEngine.status === 'ready'
-    && GMapApi.isGoogleMapsReady();
-}
-
-/** Leaflet·이전 엔진이 캔버스 DOM 에 남긴 자식·클래스(leaflet-*)·_leaflet_id 를 깨끗하게 비운다 */
-function scrubMapCanvasDom(el) {
-  if (!el) return;
-  if ('innerHTML' in el) el.innerHTML = '';
-  if (el.classList) {
-    for (const cls of Array.from(el.classList)) {
-      if (cls.indexOf('leaflet-') === 0) el.classList.remove(cls);
-    }
-  }
-  if (el._leaflet_id !== undefined) {
-    try { delete el._leaflet_id; } catch (e) { try { el._leaflet_id = undefined; } catch (e2) { /* ignore */ } }
-  }
+  return ui.mapEngine.status === 'ready' && GMapApi.isGoogleMapsReady();
 }
 
 function destroyMapEngines() {
-  MapApi.destroyMap();
   GMapApi.destroyGoogleMap();
-  // 재사용 캔버스(mapCanvasEl)는 Leaflet 이 오염시킨 DOM 째 버리고, 다음 마운트 때 새 노드를 만든다
   if (mapCanvasEl) {
     if (mapCanvasEl.parentNode) mapCanvasEl.parentNode.removeChild(mapCanvasEl);
-    scrubMapCanvasDom(mapCanvasEl);
+    mapCanvasEl.innerHTML = '';
     mapCanvasEl = null;
   }
-  // 모바일 전체 화면 지도 캔버스(#mm-map-canvas)도 같은 잔여물 제거
+  // 모바일 전체 화면 지도 캔버스(#mm-map-canvas)의 이전 자식도 비운다
   const mmCanvas = typeof document !== 'undefined' ? document.getElementById('mm-map-canvas') : null;
-  if (mmCanvas) scrubMapCanvasDom(mmCanvas);
-  activeMapEngine = null;
+  if (mmCanvas) mmCanvas.innerHTML = '';
   lastMapFitKey = '';
 }
 
@@ -200,10 +182,21 @@ function scrubKeyFromText(text) {
 
 function startGoogleMapsLoad() {
   const key = getGoogleMapsApiKey();
-  if (!key || MAPS_CONFIG.defaultProvider === 'leaflet' || !isOnline()) return;
+  if (!key) {
+    ui.mapEngine = { active: 'google', status: 'error', error: MAP_NO_KEY_MESSAGE, code: 'no-key' };
+    destroyMapEngines();
+    scheduleRender();
+    return;
+  }
+  if (!isOnline()) {
+    ui.mapEngine = { active: 'google', status: 'error', error: MAP_OFFLINE_MESSAGE, code: 'offline' };
+    destroyMapEngines();
+    scheduleRender();
+    return;
+  }
   const seq = ++mapLoadSeq; // 같은 키 재시도·다른 키 저장이 겹쳐도 이전 로드 결과가 새 상태를 덮지 않게
-  ui.mapEngine = { active: 'leaflet', status: 'loading', error: '', code: '' };
-  scheduleRender(); // 첫 렌더부터 'Google Maps 연결 중'을 보여 준다 (Leaflet/OSM 배지로 굳지 않게)
+  ui.mapEngine = { active: 'google', status: 'loading', error: '', code: '' };
+  scheduleRender(); // 첫 렌더부터 'Google Maps 연결 중'을 보여 주고, 그동안은 오프라인 순서도를 보여 준다
   GMapApi.loadGoogleMaps(key, { language: MAPS_CONFIG.language, region: MAPS_CONFIG.region }).then((res) => {
     if (seq !== mapLoadSeq) return; // 더 새로운 로드가 시작됐으면 이 결과는 버린다
     if (res && res.code === 'superseded') return; // 로더가 리셋된 뒤 끝난 이전 요청 — 무시
@@ -214,8 +207,8 @@ function startGoogleMapsLoad() {
       scheduleRender();
     } else {
       ui.mapEngine = {
-        active: 'leaflet', status: 'error',
-        error: (res && res.error) || 'Google Maps를 불러오지 못했어요. 무료 OpenStreetMap 지도로 표시합니다.',
+        active: 'google', status: 'error',
+        error: (res && res.error) || MAP_LOAD_FALLBACK_MESSAGE,
         code: (res && res.code) || 'load-error',
       };
       destroyMapEngines();
@@ -225,23 +218,17 @@ function startGoogleMapsLoad() {
   });
 }
 
-/** 키 저장·삭제·온라인 복귀 뒤 엔진 상태를 다시 맞춘다 */
+/** 키 저장·삭제·온라인 복귀·다시 연결 뒤 엔진 상태를 다시 맞춘다 */
 function refreshMapEngine() {
   mapLoadSeq += 1; // 진행 중이던 이전 로드는 무효화
-  const key = getGoogleMapsApiKey();
-  if (!key || MAPS_CONFIG.defaultProvider === 'leaflet' || !isOnline()) {
-    ui.mapEngine = { active: 'leaflet', status: 'idle', error: '', code: '' };
-    destroyMapEngines();
-    return;
-  }
   startGoogleMapsLoad();
 }
 
 function initMapEngine() {
   GMapApi.onGoogleMapsError(({ message, code }) => {
-    // 이미 로드된 뒤 gm_authFailure 가 늦게 발생한 경우 — 즉시 Leaflet 폴백 + 안내
+    // 이미 로드된 뒤 gm_authFailure 가 늦게 발생한 경우 — 즉시 오프라인 순서도로 전환 + 안내
     if (!hasGoogleMapActive() && ui.mapEngine.status === 'error' && ui.mapEngine.code === (code || 'auth-failure')) return;
-    ui.mapEngine = { active: 'leaflet', status: 'error', error: message || GMapApi.GOOGLE_AUTH_FAILURE_MESSAGE, code: code || 'auth-failure' };
+    ui.mapEngine = { active: 'google', status: 'error', error: message || GMapApi.GOOGLE_AUTH_FAILURE_MESSAGE, code: code || 'auth-failure' };
     destroyMapEngines();
     toast(ui.mapEngine.error, 'danger', 6000);
     scheduleRender();
@@ -254,9 +241,10 @@ function describeMapEngine() {
   const active = hasGoogleMapActive();
   const loading = ui.mapEngine.status === 'loading';
   return {
-    active: active ? 'google' : 'leaflet',
+    active: 'google',
+    ready: active,
     loading,
-    label: active ? 'Google Maps 한국어 활성' : loading ? 'Google Maps 연결 중…' : '무료 OpenStreetMap 사용 중',
+    label: active ? 'Google Maps 한국어 활성' : loading ? 'Google Maps 연결 중…' : ui.mapEngine.status === 'error' ? '오프라인 순서도 표시 중' : 'Google Maps 한국어 대기',
     status: ui.mapEngine.status,
     error: ui.mapEngine.error,
     code: ui.mapEngine.code,
@@ -298,9 +286,8 @@ function adoptedContext(day) {
 
 function isDiagramOn() {
   if (ui.mapMode === 'diagram') return true;
-  if (!hasGoogleMapActive() && !MapApi.isLeafletAvailable()) return true;
   if (ui.mapMode === 'auto' && !isOnline()) return true;
-  return false;
+  return !hasGoogleMapActive();
 }
 
 function bookingPillClass(status) {
@@ -973,14 +960,14 @@ function renderMobileMapOverlay(ctx) {
   const diagramOn = isDiagramOn();
   const googleOn = hasGoogleMapActive();
   const googleLoading = ui.mapEngine.status === 'loading';
-  const enginePill = googleOn ? 'Google Maps 한국어' : googleLoading ? 'Google Maps 연결 중…' : 'OpenStreetMap';
+  const enginePill = googleOn ? 'Google Maps 한국어' : googleLoading ? 'Google Maps 연결 중…' : '오프라인 순서도';
   const s = ui.search;
   const rows = ctx.rows;
   const resultsHtml = (s.open && (s.results.length || s.error || s.loading || s.note)) ? `
     <div class="map-search-results mm-results">
-      ${s.loading ? `<div class="sr-item muted">${googleOn ? '검색 중… (Google 장소 검색 · 버튼/Enter로만 조회)' : '검색 중… (OpenStreetMap 검색 · 초당 1회 제한)'}</div>` : ''}
+      ${s.loading ? '<div class="sr-item muted">검색 중… (Google 장소 검색 · 버튼/Enter로만 조회)</div>' : ''}
       ${s.note ? `<div class="sr-item sr-note">${esc(s.note)}</div>` : ''}
-      ${s.error ? `<div class="sr-item"><div class="sr-addr">${esc(s.error)}</div></div>` : ''}
+      ${s.error ? `<div class="sr-item"><div class="sr-addr">${esc(s.error)}</div><div class="sr-actions"><a class="btn btn-sm" href="${esc(MapApi.googleMapsSearchUrl(null, null, s.query || ''))}" target="_blank" rel="noopener">Google 지도에서 직접 검색</a></div></div>` : ''}
       ${s.results.map((r, i) => {
         const meta = ratingLine(r);
         return `<div class="sr-item mm-result" data-index="${i}">
@@ -1014,13 +1001,15 @@ function renderMobileMapOverlay(ctx) {
       </div>
       <div class="mm-search">
         <div class="map-search-row">
-          <input class="input mm-search-input" type="search" placeholder="${googleOn ? '장소 이름 검색 (Google 장소 검색 · 버튼/Enter로만 조회)' : '장소 이름 검색 (버튼/Enter로만 조회)'}" value="${esc(s.query || '')}" data-enter="map-search" data-bind="searchQuery" autocomplete="off" enterkeyhint="search">
+          <input class="input mm-search-input" type="search" placeholder="장소 이름 검색 (Google 장소 검색 · 버튼/Enter로만 조회)" value="${esc(s.query || '')}" data-enter="map-search" data-bind="searchQuery" autocomplete="off" enterkeyhint="search">
           <button class="btn btn-sm btn-primary" data-action="map-search">검색</button>
         </div>
         ${resultsHtml}
         ${ui.mmDetail ? renderPlaceDetailHtml(ui.mmDetail) : ''}
         ${ui.previewPin ? `<div class="map-preview-bar"><span>📍 임시 핀: <strong>${esc(String(ui.previewPin.lat))}, ${esc(String(ui.previewPin.lng))}</strong>${ui.previewPin.title ? ` · ${esc(ui.previewPin.title)}` : ''}</span><button class="btn btn-sm btn-primary" data-action="preview-add">이 위치 추가</button><button class="btn btn-sm" data-action="preview-cancel">취소</button></div>` : ''}
         ${renderCatLegend()}
+        ${!googleOn && !googleLoading && ui.mapEngine.error ? `<div class="map-tile-warning">⚠ ${esc(ui.mapEngine.error)} <button class="btn btn-sm" data-action="gmap-reconnect">🔄 Google 지도 다시 연결</button></div>` : ''}
+        ${googleLoading ? `<div class="map-tile-warning">${esc(MAP_LOADING_TEXT)}</div>` : ''}
       </div>
       <div class="mm-map-wrap">
         <div id="mm-map-canvas" class="mm-map-canvas"${diagramOn ? ' hidden' : ''}></div>
@@ -1041,7 +1030,7 @@ function renderMapPanel(ctx) {
   const diagramOn = isDiagramOn();
   const googleOn = hasGoogleMapActive();
   const googleLoading = ui.mapEngine.status === 'loading';
-  const enginePill = googleOn ? 'Google Maps 한국어' : googleLoading ? 'Google Maps 연결 중…' : 'OpenStreetMap';
+  const enginePill = googleOn ? 'Google Maps 한국어' : googleLoading ? 'Google Maps 연결 중…' : '오프라인 순서도';
   const scopeLabel = ui.mapScope === 'all' ? '전체 일차' : `Day ${day.dayNum}`;
   const s = ui.search;
   let bodyHtml = '';
@@ -1050,9 +1039,9 @@ function renderMapPanel(ctx) {
   }
   const resultsHtml = (s.open && (s.results.length || s.error || s.loading || s.note)) ? `
     <div class="map-search-results">
-      ${s.loading ? `<div class="sr-item muted">${googleOn ? '검색 중… (Google 장소 검색 · 버튼/Enter로만 조회)' : '검색 중… (Nominatim · 초당 1회 제한)'}</div>` : ''}
+      ${s.loading ? '<div class="sr-item muted">검색 중… (Google 장소 검색 · 버튼/Enter로만 조회)</div>' : ''}
       ${s.note ? `<div class="sr-item sr-note">${esc(s.note)}</div>` : ''}
-      ${s.error ? `<div class="sr-item"><div class="sr-addr">${esc(s.error)}</div></div>` : ''}
+      ${s.error ? `<div class="sr-item"><div class="sr-addr">${esc(s.error)}</div><div class="sr-actions"><a class="btn btn-sm" href="${esc(MapApi.googleMapsSearchUrl(null, null, s.query || ''))}" target="_blank" rel="noopener">Google 지도에서 직접 검색</a></div></div>` : ''}
       ${s.results.map((r, i) => {
         const meta = ratingLine(r);
         return `
@@ -1073,14 +1062,12 @@ function renderMapPanel(ctx) {
       <button class="btn btn-sm" data-action="preview-cancel">취소</button>
     </div>` : '';
 
-  const searchHint = googleOn
-    ? 'Google 장소 검색 (Places API New · 버튼/Enter로만 조회 · 상세 정보는 결과의 「상세 보기」를 눌렀을 때만 요청) · 개인 주소·예약정보는 검색어에 넣지 마세요.'
-    : `${SEARCH_LIMITATION_NOTICE} · Nominatim 공개 서버(초당 1회 제한, 결과 캐시) · 개인 주소·예약정보는 검색어에 넣지 마세요.`;
+  const searchHint = 'Google 장소 검색 (Places API New · 버튼/Enter로만 조회 · 상세 정보는 결과의 「상세 보기」를 눌렀을 때만 요청) · 개인 주소·예약정보는 검색어에 넣지 마세요.';
   const attribution = googleOn
     ? '지도 © Google · 온라인 전용 · 점선 = 직선 연결, 실선 = 경로 조회 결과 · 핀을 누르면 장소 정보창이 열립니다'
     : googleLoading
       ? '지도 © Google · 온라인 전용 · Google Maps 한국어 지도를 준비하고 있습니다'
-      : '지도 © OpenStreetMap contributors · 온라인 전용(타일 오프라인 저장 없음) · 점선 = 직선 연결, 실선 = 경로 조회 결과 · 핀을 누르면 장소 상세가 열립니다';
+      : '오프라인 순서도 — 일정·주소·좌표로 그린 배경 없는 지도입니다 · 온라인이 되면 Google 지도로 표시됩니다';
 
   return `
     <section class="map-panel${ui.mapCollapsed ? ' is-collapsed' : ''}" id="map-panel">
@@ -1094,19 +1081,18 @@ function renderMapPanel(ctx) {
       </div>
       <div class="map-body">
         <div class="map-search-row">
-          <input id="map-search-input" class="input" type="search" placeholder="${googleOn ? '장소 이름 검색 (Google 장소 검색 · 버튼/Enter로만 조회)' : '장소 이름 검색 (버튼/Enter로만 조회)'}" value="${esc(s.query || '')}" data-enter="map-search" data-bind="searchQuery" autocomplete="off" enterkeyhint="search">
+          <input id="map-search-input" class="input" type="search" placeholder="장소 이름 검색 (Google 장소 검색 · 버튼/Enter로만 조회)" value="${esc(s.query || '')}" data-enter="map-search" data-bind="searchQuery" autocomplete="off" enterkeyhint="search">
           <button class="btn btn-sm btn-primary" data-action="map-search">검색</button>
         </div>
         <div class="hint" style="padding:4px 10px 6px;">${esc(searchHint)}</div>
         ${resultsHtml}
         ${previewHtml}
-        ${ui.mapEngine.status === 'error' && ui.mapEngine.error ? `<div class="map-tile-warning">⚠ ${esc(ui.mapEngine.error)}</div>` : ''}
-        ${googleLoading && diagramOn ? `<div class="map-tile-warning">${esc(MAP_LOADING_TEXT)}</div>` : ''}
-        ${ui.tileWarning && !diagramOn ? `<div class="map-tile-warning">🛜 배경 지도 타일을 불러오지 못했어요(오프라인일 수 있음). 핀·동선은 그대로 보이며, <button class="btn btn-sm" data-action="toggle-diagram">순서도</button>로도 볼 수 있어요.</div>` : ''}
+        ${ui.mapEngine.status === 'error' && ui.mapEngine.error ? `<div class="map-tile-warning">⚠ ${esc(ui.mapEngine.error)} <button class="btn btn-sm" data-action="gmap-reconnect">🔄 Google 지도 다시 연결</button></div>` : ''}
+        ${googleLoading ? `<div class="map-tile-warning">${esc(MAP_LOADING_TEXT)}</div>` : ''}
         <div id="map-canvas-slot" class="map-canvas-slot"${diagramOn ? ' hidden' : ''}></div>
         <div id="map-diagram-slot" class="map-diagram-wrap"${diagramOn ? '' : ' hidden'}>${bodyHtml}</div>
         <div class="map-attribution-note">
-          ${esc(attribution)} · ${ui.pinMode ? '📍 지도를 눌러 임시 핀을 찍으세요' : googleOn ? '핀을 누르면 장소 정보창이 열립니다' : '핀을 누르면 장소 상세가 열립니다'}
+          ${esc(attribution)} · ${ui.pinMode ? '📍 지도를 눌러 임시 핀을 찍으세요' : googleOn ? '핀을 누르면 장소 정보창이 열립니다' : diagramOn ? '순서도에는 일정 순서와 구간 거리가 표시됩니다' : '핀을 누르면 장소 정보창이 열립니다'}
         </div>
       </div>
     </section>`;
@@ -1198,7 +1184,6 @@ function focusMapToStop(stopId) {
   if (!stop || !Number.isFinite(stop.lat) || !Number.isFinite(stop.lng)) return false;
   ui.mobileMapStopId = stopId;
   if (hasGoogleMapActive()) GMapApi.panGoogleMapTo(stop.lat, stop.lng);
-  else MapApi.focusLatLng(stop.lat, stop.lng);
   return true;
 }
 
@@ -1234,7 +1219,7 @@ function afterRenderPlan() {
   const narrow = typeof window !== 'undefined' && window.innerWidth < 860;
   // 모바일에서는 일정 화면의 지도 패널을 숨기므로(전체 화면 지도 사용) 지도 엔진을 마운트하지 않는다
   if (narrow && !overlayOpen) {
-    if (activeMapEngine || mapCanvasEl) destroyMapEngines();
+    if (mapCanvasEl || GMapApi.getGoogleMapInstance()) destroyMapEngines();
     return;
   }
   const slot = document.getElementById(overlayOpen ? 'mm-map-canvas' : 'map-canvas-slot');
@@ -1242,32 +1227,12 @@ function afterRenderPlan() {
   const diagramOn = isDiagramOn();
   const ctx = dayContext(ui.dayId);
   if (diagramOn) {
-    if (!overlayOpen && mapCanvasEl && mapCanvasEl.parentNode) mapCanvasEl.parentNode.removeChild(mapCanvasEl);
+    // 오프라인·로딩 중·연결 실패: Google 지도 캔버스를 정리하고 순서도(SVG)를 그대로 보여 준다
+    if (mapCanvasEl || GMapApi.getGoogleMapInstance()) destroyMapEngines();
     return;
   }
-  if (!ctx) return;
+  if (!ctx || !hasGoogleMapActive()) return;
 
-  // Google Maps 로딩 중에는 Leaflet(OpenStreetMap)을 먼저 마운트하지 않고 안내 플레이스홀더만 보여 준다.
-  // 로드가 ready 로 끝나면 startGoogleMapsLoad → destroyMapEngines → scheduleRender 로 깨끗한 새 캔버스에 Google 지도를 마운트하고,
-  // error 로 끝날 때만 아래 Leaflet 폴백으로 내려온다.
-  if (ui.mapEngine.status === 'loading') {
-    if (activeMapEngine || mapCanvasEl) destroyMapEngines();
-    slot.innerHTML = '';
-    const ph = document.createElement('div');
-    ph.className = 'map-loading-placeholder';
-    ph.setAttribute('role', 'status');
-    ph.textContent = MAP_LOADING_TEXT;
-    slot.appendChild(ph);
-    activeMapEngine = null;
-    lastMapFitKey = '';
-    return;
-  }
-
-  const engine = hasGoogleMapActive() ? 'google' : 'leaflet';
-  if (activeMapEngine && activeMapEngine !== engine) {
-    // 엔진 전환(Leaflet ↔ Google) — 이전 지도와 캠버스 DOM 잔여물을 모두 정리
-    destroyMapEngines();
-  }
   // 전체 화면 지도는 #mm-map-canvas 자체를, 데스크톱은 재사용 캔버스를 슬롯에 넣는다
   let canvas;
   if (overlayOpen) {
@@ -1278,7 +1243,6 @@ function afterRenderPlan() {
     slot.hidden = false;
     if (canvas.parentNode !== slot) slot.appendChild(canvas);
   }
-  activeMapEngine = engine;
 
   const cbs = {
     onMapClick: (p) => {
@@ -1288,11 +1252,6 @@ function afterRenderPlan() {
       toast('임시 핀을 찍었어요 — "이 위치 추가"로 장소를 등록하세요');
       render();
     },
-    onMarkerClick: (stopId) => {
-      ui.selectedStopId = stopId;
-      ui.sheet = { stopId, tab: 'info' };
-      render();
-    },
     // Google InfoWindow — 일정 카드 연동(선택 표시·스크롤)은 다시 그리지 않고 DOM 에서만 표시
     onMarkerSelect: (stopId) => { highlightStopCard(stopId); },
     onPreviewDrag: (p) => {
@@ -1300,38 +1259,26 @@ function afterRenderPlan() {
       ui.previewPin = { ...ui.previewPin, lat: p.lat, lng: p.lng };
       render();
     },
-    onTilesFail: () => {
-      if (!ui.tileWarning) { ui.tileWarning = true; render(); }
-    },
   };
 
-  if (engine === 'google') {
-    if (!GMapApi.isGoogleMapMountedOn(canvas)) {
-      const ok = GMapApi.mountGoogleMap(canvas, cbs);
-      if (!ok) {
-        // API 는 로드됐지만 지도 생성에 실패 — 원인을 함께 보여 주고 무료 OpenStreetMap 으로 깔끔하게 폴백한다
-        const detail = scrubKeyFromText(GMapApi.getLastMountError ? GMapApi.getLastMountError() : '');
-        const baseError = 'Google 지도를 표시하지 못해 무료 OpenStreetMap 지도로 전환했어요.';
-        ui.mapEngine = {
-          active: 'leaflet', status: 'error',
-          error: detail ? `${baseError} (원인: ${detail})` : baseError,
-          code: 'mount-error',
-        };
-        GMapApi.destroyGoogleMap();
-        activeMapEngine = null;
-        if (overlayOpen) scrubMapCanvasDom(canvas);
-        else if (canvas.parentNode) canvas.parentNode.removeChild(canvas);
-        mapCanvasEl = null;
-        lastMapFitKey = '';
-        toast(ui.mapEngine.error, 'danger', 5000);
-        scheduleRender();
-        return;
-      }
+  if (!GMapApi.isGoogleMapMountedOn(canvas)) {
+    const ok = GMapApi.mountGoogleMap(canvas, cbs);
+    if (!ok) {
+      // API 는 로드됐지만 지도 생성에 실패 — 원인을 함께 보여 주고 오프라인 순서도로 전환한다
+      const detail = scrubKeyFromText(GMapApi.getLastMountError ? GMapApi.getLastMountError() : '');
+      ui.mapEngine = {
+        active: 'google', status: 'error',
+        error: detail ? `${MAP_MOUNT_FALLBACK_MESSAGE} (원인: ${detail})` : MAP_MOUNT_FALLBACK_MESSAGE,
+        code: 'mount-error',
+      };
+      GMapApi.destroyGoogleMap();
+      if (mapCanvasEl && mapCanvasEl.parentNode) mapCanvasEl.parentNode.removeChild(mapCanvasEl);
+      mapCanvasEl = null;
       lastMapFitKey = '';
+      toast(ui.mapEngine.error, 'danger', 5000);
+      scheduleRender();
+      return;
     }
-  } else if (!MapApi.isMountedOn(canvas)) {
-    const ok = MapApi.mountMap(canvas, cbs);
-    if (!ok) return;
     lastMapFitKey = '';
   }
 
@@ -1340,13 +1287,9 @@ function afterRenderPlan() {
   const data = scope === 'all'
     ? MapApi.buildAllDaysMapData(store, { selectedDayId: ui.dayId, selectedStopId: selectedId })
     : MapApi.buildDayMapData(store, ctx.day.id, ctx.variant.id, ctx.rows, selectedId);
-  const fitKey = `${engine}|${overlayOpen ? 'mm' : 'main'}|${ui.dayId}|${scope}|${ctx.variant.id}|${ui.mapVersion}`;
+  const fitKey = `google|${overlayOpen ? 'mm' : 'main'}|${ui.dayId}|${scope}|${ctx.variant.id}|${ui.mapVersion}`;
   const needFit = fitKey !== lastMapFitKey || !!ui.previewPin;
-  if (engine === 'google') {
-    GMapApi.renderGoogleMapItems({ markers: data.markers, lines: data.lines, previewPin: ui.previewPin, fit: needFit, fitKey });
-  } else {
-    MapApi.renderMapItems({ markers: data.markers, lines: data.lines, previewPin: ui.previewPin, fit: needFit, fitKey });
-  }
+  GMapApi.renderGoogleMapItems({ markers: data.markers, lines: data.lines, previewPin: ui.previewPin, fit: needFit, fitKey });
   lastMapFitKey = fitKey;
 }
 
@@ -1688,20 +1631,23 @@ function renderShareView() {
       </div>
     </div>`);
 
-  // 4-1) 지도 엔진 설정 (Google Maps 한국어 · 도메인 제한 기본 키 내장 + 기기별 덮어쓰기)
+  // 4-1) 지도 엔진 설정 (Google Maps 한국어 전용 · 도메인 제한 기본 키 내장 + 기기별 덮어쓰기)
   const ge = describeMapEngine();
   const hasStoredKey = ge.keySource === 'local';
   parts.push(`
     <div class="panel" id="map-engine-settings">
-      <div class="panel-title">🗺 지도 엔진 설정 (Google Maps 한국어)</div>
-      <div class="panel-sub">도메인 제한(${esc(GOOGLE_MAPS_SITE_RESTRICTION)}) 기본 키가 내장돼 있어 새로고침·다른 기기에서도 바로 Google Maps(한국어·region=KR)로 연결합니다. 기기별 키를 넣으면 이 기기에서만 기본 키를 덮어쓰고, 둘 다 없거나 로드·인증에 실패하면 무료 OpenStreetMap(Leaflet)으로 폴백합니다.</div>
+      <div class="panel-title">🗺 지도 엔진 설정 (Google Maps 한국어 전용)</div>
+      <div class="panel-sub">Google Maps 한국어(region=KR) 전용 지도입니다. 도메인 제한(${esc(GOOGLE_MAPS_SITE_RESTRICTION)}) 기본 키가 내장돼 있어 새로고침·다른 기기에서도 바로 연결하고, 기기별 키를 넣으면 이 기기에서만 기본 키를 덮어씁니다. 오프라인이거나 연결에 실패하면 일정·주소·좌표로 그린 오프라인 순서도(SVG)를 보여 주며, 「🔄 Google 지도 다시 연결」로 다시 시도할 수 있어요.</div>
       <div class="map-engine-status">
-        <span class="pill ${ge.active === 'google' ? 'pill-ok' : ge.loading ? 'pill-blue' : ge.status === 'error' ? 'pill-warn' : 'pill-muted'}">${esc(ge.label)}</span>
+        <span class="pill ${ge.ready ? 'pill-ok' : ge.loading ? 'pill-blue' : ge.status === 'error' ? 'pill-warn' : 'pill-muted'}">${esc(ge.label)}</span>
         ${ge.loading ? '<span class="pill pill-blue">Google Maps 불러오는 중…</span>' : ''}
-        ${ge.status === 'error' ? '<span class="pill pill-warn">키 오류 — OpenStreetMap 폴백</span>' : ''}
+        ${ge.status === 'error' ? `<span class="pill pill-warn">${ge.code === 'no-key' ? 'API 키 없음' : '지도 연결 오류 — 오프라인 순서도'}</span>` : ''}
         ${ge.keyMasked ? `<span class="pill">${hasStoredKey ? '이 기기 키' : '내장 기본 키'} ${esc(ge.keyMasked)}</span>` : ''}
       </div>
       ${ge.status === 'error' && ge.error ? `<div class="notice notice-warn mt-8">${esc(ge.error)}</div>` : ''}
+      <div class="flex gap-8 flex-wrap mt-8">
+        <button class="btn btn-sm" data-action="gmap-reconnect">🔄 Google 지도 다시 연결</button>
+      </div>
       <div class="notice mt-8">
         Google Cloud 콘솔에서 발급한 키를 <strong>웹사이트 제한</strong> <span class="mono">${esc(GOOGLE_MAPS_SITE_RESTRICTION)}</span> 으로 묶은 뒤 넣어 주세요.
         기기별 키는 <strong>이 기기의 localStorage에만</strong> 임시 저장되고 코드·내보내기(JSON·PDF)·AI 스냅샷·GitHub에는 들어가지 않아요. 입력칸은 <span class="mono">password</span> 가림 처리라 화면 캡처에도 남지 않고, 저장 뒤에는 끝 4자리만 보입니다.
@@ -1714,7 +1660,7 @@ function renderShareView() {
           <button class="btn btn-sm" data-action="gmaps-key-clear" ${hasStoredKey ? '' : 'disabled'}>지우기</button>
         </div>
       </div>
-      <div class="hint mt-8">우선순위: 이 기기 저장 키(localStorage) → js/maps-config.js 내장 기본 키(도메인 제한) → 둘 다 없거나 실패하면 무료 OpenStreetMap으로 폴백. 상세 정보(영업시간·전화번호·웹사이트·대표 사진)는 검색 결과의 「상세 보기」를 눌렀을 때만 요청합니다.</div>
+      <div class="hint mt-8">우선순위: 이 기기 저장 키(localStorage) → js/maps-config.js 내장 기본 키(도메인 제한). 연결에 실패하거나 오프라인이면 오프라인 순서도로 표시하며, 「🔄 Google 지도 다시 연결」로 다시 시도합니다. 상세 정보(영업시간·전화번호·웹사이트·대표 사진)는 검색 결과의 「상세 보기」를 눌렀을 때만 요청합니다.</div>
     </div>`);
 
   // 5) 오프라인 준비·복원 점검
@@ -2284,7 +2230,6 @@ function renderAddPlaceModal(m) {
   const f = m.form;
   const s = m.search || {};
   const day = store.getDay(m.dayId);
-  const googleSearch = hasGoogleMapActive();
   const results = (s.results || []).map((r, i) => {
     const isGoogle = r.source === 'google';
     const meta = ratingLine(r);
@@ -2301,12 +2246,8 @@ function renderAddPlaceModal(m) {
       </div>
     </div>`;
   }).join('');
-  const searchLabel = googleSearch
-    ? '장소 검색 — Google 장소 검색 (Places API New · 버튼/Enter로만 · 상세는 클릭 시에만)'
-    : '장소 검색 (Nominatim 공개 서버 · 버튼/Enter로만 · 초당 1회 · 결과 캐시)';
-  const searchHint = googleSearch
-    ? '버튼/Enter로만 조회해요. 결과 카드는 별점·리뷰 수·주소만 가볍게 받아오고, 영업시간·전화번호·웹사이트·대표 사진은 「상세 보기」를 눌렀을 때만 불러옵니다. 개인 주소·예약정보는 검색어에 넣지 마세요.'
-    : `${SEARCH_LIMITATION_NOTICE} · 상세 주소·예약정보는 검색어에 넣지 마세요.`;
+  const searchLabel = '장소 검색 — Google 장소 검색 (Places API New · 버튼/Enter로만 · 상세는 클릭 시에만)';
+  const searchHint = '버튼/Enter로만 조회해요. 결과 카드는 별점·리뷰 수·주소만 가볍게 받아오고, 영업시간·전화번호·웹사이트·대표 사진은 「상세 보기」를 눌렀을 때만 불러옵니다. 개인 주소·예약정보는 검색어에 넣지 마세요.';
   return `
     <div class="modal modal-wide" role="dialog" aria-modal="true">
       <div class="modal-head">
@@ -2324,7 +2265,7 @@ function renderAddPlaceModal(m) {
           <div class="hint mt-4">${esc(searchHint)}</div>
         </div>
         ${s.note ? `<div class="notice notice-warn mb-8">${esc(s.note)}</div>` : ''}
-        ${s.error ? `<div class="notice notice-warn mb-8">${esc(s.error)}</div>` : ''}
+        ${s.error ? `<div class="notice notice-warn mb-8">${esc(s.error)}${s.query ? `<div class="mt-4"><a class="btn btn-sm" href="${esc(MapApi.googleMapsSearchUrl(null, null, s.query))}" target="_blank" rel="noopener">Google 지도에서 직접 검색</a></div>` : ''}</div>` : ''}
         ${results ? `<div class="notice mb-8" style="padding:0"><div class="map-search-results" style="border:0;max-height:260px">${results}</div></div>` : ''}
         ${renderPlaceDetailHtml(m.detail)}
         ${(!s.loading && s.done && !s.error && !(s.results || []).length) ? '<div class="notice notice-warn mb-8">검색 결과가 없어요 — 아래에 이름과 좌표를 직접 입력하거나 구글 맵스 링크를 붙여넣으세요.</div>' : ''}
@@ -2468,7 +2409,7 @@ function openAddPlaceModal({ prefill = {}, target = {} } = {}) {
     type: 'add-place',
     dayId: day.id,
     variantId,
-    search: { results: [], loading: false, done: false, error: '', provider: hasGoogleMapActive() ? 'google' : 'openstreetmap', note: '' },
+    search: { results: [], loading: false, done: false, error: '', query: '', provider: 'google', note: '' },
     detail: null,
     picked: null,
     form: {
@@ -2479,23 +2420,16 @@ function openAddPlaceModal({ prefill = {}, target = {} } = {}) {
   };
 }
 
-// 장소 검색 공통 — Google Maps(Places API New) 활성 시 Google 장소 검색, 실패하면 기존 Nominatim 으로 자연스럽게 폴백
+// 장소 검색 공통 — Google Places API (New) 전용. 실패하면 정확한 오류를 돌려주고 app.js 가 「Google 지도에서 직접 검색」 링크를 보여 준다.
 async function runPlaceSearch(query) {
   const q = String(query || '').trim();
-  if (q.length < 2) return { ok: false, error: '검색어를 2자 이상 입력하세요.', results: [], provider: 'none', note: '' };
-  if (hasGoogleMapActive()) {
-    const g = await GMapApi.searchPlacesGoogle(q);
-    if (g.ok) return { ok: true, results: g.results || [], cached: !!g.cached, provider: 'google', note: '' };
-    // 검색 실패·API 미활성 → 기존 버튼식 Nominatim 검색으로 폴백
-    const n = await MapApi.searchPlaces(q);
-    return {
-      ...n,
-      provider: 'openstreetmap',
-      note: 'Google 장소 검색을 사용할 수 없어 기존 OpenStreetMap(Nominatim) 검색으로 대체했어요.',
-    };
-  }
-  const n = await MapApi.searchPlaces(q);
-  return { ...n, provider: 'openstreetmap', note: '' };
+  if (q.length < 2) return { ok: false, error: '검색어를 2자 이상 입력하세요.', results: [], provider: 'google', note: '' };
+  const g = await GMapApi.searchPlacesGoogle(q);
+  if (g.ok) return { ok: true, results: g.results || [], cached: !!g.cached, provider: 'google', note: '' };
+  return {
+    ok: false, results: [], provider: 'google', note: '',
+    error: g.error || 'Google 장소 검색에 실패했어요. 잠시 뒤 다시 시도하거나 Google 지도에서 직접 검색해 보세요.',
+  };
 }
 
 async function submitAddPlace(m, extra = {}) {
@@ -2596,16 +2530,23 @@ const actions = {
   },
   'gmaps-key-clear': () => {
     clearGoogleMapsApiKey();
-    ui.mapEngine = { active: 'leaflet', status: 'idle', error: '', code: '' };
+    ui.mapEngine = { active: 'google', status: 'idle', error: '', code: '' };
     destroyMapEngines();
+    GMapApi.resetGoogleMapsLoader();
     if (getGoogleMapsApiKey()) {
       // 기본 키가 내장돼 있으면 기기 키만 지우고 기본 키로 다시 연결한다
-      GMapApi.resetGoogleMapsLoader();
       toast('기기 저장 키를 지웠어요. 기본 Google Maps 키로 표시합니다.', 'ok');
       refreshMapEngine();
     } else {
-      toast('Google Maps 키를 지웠어요. 무료 OpenStreetMap 지도로 표시합니다.');
+      ui.mapEngine = { active: 'google', status: 'error', error: MAP_NO_KEY_MESSAGE, code: 'no-key' };
+      toast('Google Maps 키를 지웠어요. 오프라인 순서도로 표시합니다.');
+      scheduleRender();
     }
+  },
+  'gmap-reconnect': () => {
+    GMapApi.resetGoogleMapsLoader();
+    toast('Google 지도에 다시 연결하는 중…');
+    refreshMapEngine();
   },
   'gmap-info-detail': (el) => {
     GMapApi.closeGoogleInfoWindow();
@@ -2863,15 +2804,15 @@ const actions = {
     const m = ui.modal;
     if (!m || m.type !== 'add-place') return;
     const q = String(m.form.query || '').trim();
-    if (q.length < 2) { m.search = { results: [], loading: false, done: false, error: '검색어를 2자 이상 입력하세요.', provider: 'none', note: '' }; render(); return; }
+    if (q.length < 2) { m.search = { results: [], loading: false, done: false, error: '검색어를 2자 이상 입력하세요.', query: q, provider: 'google', note: '' }; render(); return; }
     m.detail = null;
-    m.search = { results: [], loading: true, done: false, error: '', provider: hasGoogleMapActive() ? 'google' : 'openstreetmap', note: '' };
+    m.search = { results: [], loading: true, done: false, error: '', query: q, provider: 'google', note: '' };
     render();
     const res = await runPlaceSearch(q);
     if (!ui.modal || ui.modal !== m) return;
     m.search = {
       results: res.results || [], loading: false, done: true, error: res.ok ? '' : res.error,
-      cached: !!res.cached, provider: res.provider || 'openstreetmap', note: res.note || '',
+      cached: !!res.cached, query: q, provider: res.provider || 'google', note: res.note || '',
     };
   },
 
@@ -3215,12 +3156,16 @@ const actions = {
   'toggle-map': () => { ui.mapCollapsed = !ui.mapCollapsed; saveUI(); },
   'map-scope': (el) => { ui.mapScope = el.dataset.scope; ui.mapVersion += 1; saveUI(); },
   'toggle-diagram': () => {
-    if (!MapApi.isLeafletAvailable() && !hasGoogleMapActive()) { toast('지도 스크립트를 불러오지 못해 순서도만 볼 수 있어요.', 'warn'); return; }
+    if (!hasGoogleMapActive()) {
+      toast('Google 지도를 연결하지 못해 오프라인 순서도로 표시 중이에요. 「🔄 Google 지도 다시 연결」을 눌러 다시 시도하세요.', 'warn');
+      return;
+    }
     ui.mapMode = isDiagramOn() ? 'map' : 'diagram';
     saveUI();
   },
   'toggle-pin-mode': () => {
-    if (isDiagramOn()) { toast('핀 찍기는 지도(온라인 타일) 모드에서만 됩니다. 순서도를 끄고 지도로 전환하세요.', 'warn'); return; }
+    if (!hasGoogleMapActive()) { toast('핀 찍기는 Google 지도가 연결됐을 때만 됩니다. 「🔄 Google 지도 다시 연결」을 눌러 다시 시도하세요.', 'warn'); return; }
+    if (isDiagramOn()) { toast('핀 찍기는 Google 지도 모드에서만 됩니다. 순서도를 끄고 지도로 전환하세요.', 'warn'); return; }
     ui.pinMode = !ui.pinMode;
     if (ui.pinMode) toast('지도를 눌러 임시 핀을 찍으세요. (확인 후 "이 위치 추가")');
   },
@@ -3229,14 +3174,13 @@ const actions = {
     if (q.length < 2) { toast('검색어를 2자 이상 입력하세요.', 'warn'); return; }
     ui.mmDetail = null;
     ui.search = {
-      ...ui.search, query: q, loading: true, open: true, error: '', results: [], note: '',
-      provider: hasGoogleMapActive() ? 'google' : 'openstreetmap',
+      ...ui.search, query: q, loading: true, open: true, error: '', results: [], note: '', provider: 'google',
     };
     render();
     const res = await runPlaceSearch(q);
     ui.search = {
       ...ui.search, loading: false, results: res.results || [], error: res.ok ? '' : res.error,
-      cached: !!res.cached, provider: res.provider || 'openstreetmap', note: res.note || '',
+      cached: !!res.cached, provider: res.provider || 'google', note: res.note || '',
     };
   },
   'pick-search-result': (el) => {
@@ -3969,8 +3913,8 @@ async function boot() {
     if (window.innerWidth >= 860 && ui.mobileMapOpen) { ui.mobileMapOpen = false; render(); }
   });
 
-  // 지도 엔진을 첫 렌더보다 먼저 시작 — 로딩 중에도 첫 화면부터 'Google Maps 연결 중'으로 보이고,
-  // 준비되면 scheduleRender 로 바로 Google 지도로 재마운트된다 (첫 화면이 Leaflet으로 굳지 않게).
+  // 지도 엔진을 첫 렌더보다 먼저 시작 — 로딩 중에도 첫 화면부터 'Google Maps 연결 중'으로 보이고(오프라인 순서도 위에 로딩 안내),
+  // 준비되면 scheduleRender 로 바로 Google 지도로 바뀐다.
   initMapEngine();
   setAppVisible(true);
   render();
