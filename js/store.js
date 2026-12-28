@@ -8,10 +8,10 @@
 //  - Undo: 최대 15단계, "내 변경만" 역적용 (다른 사람/이후 변경 revision 은 보호)
 
 import {
-  SCHEMA_VERSION, DB_NAME, DB_VERSION, ENTITY_STORES, DEFAULT_ROUNDING_RULE, CURRENCIES,
+  SCHEMA_VERSION, DB_NAME, DB_VERSION, ENTITY_STORES, DEFAULT_ROUNDING_RULE, CURRENCIES, TRIP_STORE,
 } from './schema.js';
-import { isoNow, isValidTime, isValidLat, isValidLng, isValidDateStr } from './time.js';
-import { buildBaliSeed } from './seed.js';
+import { isoNow, isValidTime, isValidLat, isValidLng, isValidDateStr, addDays } from './time.js';
+import { buildBaliSeed, VERIFIED_COORDS } from './seed.js';
 import { isLegacyV1, migrateV1ToV11 } from './schema-migrations/v1_to_v1.1.js';
 
 export const UNDO_LIMIT = 15;
@@ -77,6 +77,57 @@ export function defaultLegFields() {
     status: '미확인',
     geometry: null,
     computedAt: null,
+  };
+}
+
+/** 새 여행(다중 여행) 기본 문서 — 4명 기본 멤버 · 빈 일차(날짜 범위가 있으면 날짜만큼) */
+export function buildNewTripDoc({ title = '새 여행', startDate = '', endDate = '', id = genId('trip') } = {}) {
+  const now = isoNow();
+  const days = [];
+  if (isValidDateStr(startDate) && isValidDateStr(endDate) && startDate <= endDate) {
+    const n = Math.min(60, Math.max(1, Math.round((Date.parse(`${endDate}T00:00:00Z`) - Date.parse(`${startDate}T00:00:00Z`)) / 86400000) + 1));
+    for (let i = 0; i < n; i += 1) {
+      const vid = `var_${i + 1}a`;
+      days.push({
+        id: `day_${i + 1}`, revision: 1, updatedBy: 'seed', updatedAt: now,
+        dayNum: i + 1, date: addDays(startDate, i), label: '', adoptedVariantId: vid,
+        variants: [{ id: vid, name: 'A안' }],
+      });
+    }
+  } else {
+    days.push({
+      id: 'day_1', revision: 1, updatedBy: 'seed', updatedAt: now,
+      dayNum: 1, date: isValidDateStr(startDate) ? startDate : '', label: '', adoptedVariantId: 'var_1a',
+      variants: [{ id: 'var_1a', name: 'A안' }],
+    });
+  }
+  const asOf = now.slice(0, 10);
+  return {
+    schemaVersion: SCHEMA_VERSION,
+    tripId: id,
+    revision: 1,
+    updatedAt: now,
+    trip: {
+      title,
+      startDate: isValidDateStr(startDate) ? startDate : '',
+      endDate: isValidDateStr(endDate) ? endDate : (isValidDateStr(startDate) ? startDate : ''),
+      endDateStatus: '', returnDateStatus: '',
+      homeTz: 'Asia/Seoul', localTz: 'Asia/Makassar',
+      members: [
+        { personId: 'm1', label: '멤버 1 / 총무', role: 'owner' },
+        { personId: 'm2', label: '멤버 2', role: 'editor' },
+        { personId: 'm3', label: '멤버 3', role: 'editor' },
+        { personId: 'm4', label: '멤버 4', role: 'viewer' },
+      ],
+      currencyRates: [
+        { cur: 'KRW', toKRW: 1, asOf, source: '기준' },
+        { cur: 'IDR', toKRW: 0.088, asOf, source: '예시값 — 사용 전 수정' },
+        { cur: 'USD', toKRW: 1450, asOf, source: '예시값 — 사용 전 수정' },
+        { cur: 'JPY', toKRW: 9.6, asOf, source: '예시값 — 사용 전 수정' },
+      ],
+    },
+    days, stops: [], legs: [], wishlist: [], votes: [], vouchers: [], assignments: [], checklist: [], expenses: [], photos: [],
+    auditLog: [{ id: genId('chg'), entityType: 'trip', entityId: id, change: 'new-trip', at: now, summary: `새 여행 생성: ${title}` }],
   };
 }
 
@@ -237,6 +288,8 @@ export class TripStore {
     this._group = null;
     this._listeners = new Set();
     this._currentLabel = null;
+    this.trips = [];        // 여행 목록(레지스트리) — [{ id, title, startDate, endDate, updatedAt, dayCount, stopCount, revision }]
+    this.activeTripId = ''; // 현재 여행 id
   }
 
   _emptyState() {
@@ -266,6 +319,8 @@ export class TripStore {
         for (const s of ENTITY_STORES) {
           if (!db.objectStoreNames.contains(s)) db.createObjectStore(s, { keyPath: s === 'meta' ? 'key' : 'id' });
         }
+        // v2: 다중 여행 스냅샷 저장소
+        if (!db.objectStoreNames.contains(TRIP_STORE)) db.createObjectStore(TRIP_STORE, { keyPath: 'id' });
       };
       req.onsuccess = () => { this.db = req.result; resolve(this.db); };
       req.onerror = () => reject(req.error || new Error('IndexedDB 열기 실패'));
@@ -301,6 +356,16 @@ export class TripStore {
       const tx = db.transaction(storeName, 'readonly');
       const req = tx.objectStore(storeName).getAll();
       req.onsuccess = () => resolve(req.result || []);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async _idbGet(storeName, key) {
+    const db = await this._openDB();
+    return new Promise((resolve, reject) => {
+      const tx = db.transaction(storeName, 'readonly');
+      const req = tx.objectStore(storeName).get(key);
+      req.onsuccess = () => resolve(req.result || null);
       req.onerror = () => reject(req.error);
     });
   }
@@ -345,8 +410,230 @@ export class TripStore {
       const v = validateImportDoc(migrated);
       if (v.ok) await this._loadDocInternal(v.doc, { source: 'migrate', preservePhotos: true });
     }
+    await this._initTripsRegistry();
+    await this._repairSeedCoords();
     this._notify('init');
     return this.state;
+  }
+
+  // ----- 다중 여행 (trips[] + activeTripId) -----
+
+  _tripEntryFromState() {
+    const trip = this.state.trip;
+    return {
+      id: this.activeTripId || trip.tripId,
+      title: trip.title || '이름 없는 여행',
+      startDate: trip.startDate || '',
+      endDate: trip.endDate || '',
+      updatedAt: trip.updatedAt || isoNow(),
+      dayCount: this.state.days.length,
+      stopCount: this.state.stops.filter((s) => s.type !== 'note').length,
+      revision: trip.revision || 0,
+    };
+  }
+
+  /** 현재 여행을 통째로 스냅샷 문서로 (다른 여행으로 전환할 때 저장) */
+  _snapshotDoc() {
+    const trip = this.state.trip;
+    return {
+      schemaVersion: SCHEMA_VERSION,
+      tripId: trip.tripId,
+      revision: trip.revision || 0,
+      updatedAt: trip.updatedAt || isoNow(),
+      trip: {
+        title: trip.title, startDate: trip.startDate, endDate: trip.endDate,
+        endDateStatus: trip.endDateStatus || '', returnDateStatus: trip.returnDateStatus || '',
+        homeTz: trip.homeTz, localTz: trip.localTz,
+        members: clone(trip.members || []), currencyRates: clone(trip.currencyRates || []),
+      },
+      days: clone(this.state.days),
+      stops: clone(this.state.stops),
+      legs: clone(this.state.legs),
+      wishlist: clone(this.state.wishlist),
+      votes: clone(this.state.votes),
+      vouchers: clone(this.state.vouchers),
+      assignments: clone(this.state.assignments),
+      checklist: clone(this.state.checklist),
+      expenses: clone(this.state.expenses),
+      auditLog: clone(this.state.history.slice(-200)),
+    };
+  }
+
+  async _persistRegistry() {
+    const rec = { key: 'trips', activeTripId: this.activeTripId, list: clone(this.trips), updatedAt: isoNow() };
+    await this._idbPut('meta', rec);
+  }
+
+  /** 현재 여행 스냅샷을 trips 저장소 + 레지스트리에 반영 */
+  async _saveActiveSnapshot() {
+    if (!this.state.trip) return;
+    if (!this.activeTripId) this.activeTripId = String(this.state.trip.tripId || '') || genId('trip');
+    if (!this.state.trip.tripId) this.state.trip.tripId = this.activeTripId;
+    const entry = this._tripEntryFromState();
+    const idx = this.trips.findIndex((e) => e.id === entry.id);
+    if (idx >= 0) this.trips[idx] = { ...this.trips[idx], ...entry }; else this.trips.push(entry);
+    const doc = this._snapshotDoc();
+    await this._idbPut(TRIP_STORE, { id: entry.id, title: entry.title, updatedAt: entry.updatedAt, doc: clone(doc) });
+    await this._persistRegistry();
+  }
+
+  /**
+   * 여행 목록 초기화.
+   *  · 기존 단일 여행 데이터(레지스트리 없음) → 현재 데이터를 그대로 첫 여행으로 감싸 자동 마이그레이션 (유실 0)
+   *  · 레지스트리가 있으면 activeTripId 와 엔티티 저장소의 현재 여행을 맞춘다
+   */
+  async _initTripsRegistry() {
+    if (!this.state.trip) return;
+    const meta = await this._idbGetAll('meta');
+    const reg = meta.find((m) => m && m.key === 'trips') || null;
+    const snapshots = await this._idbGetAll(TRIP_STORE);
+    const snapIds = new Set(snapshots.map((s) => s && s.id));
+    let list = reg && Array.isArray(reg.list) ? reg.list.filter((x) => x && x.id && snapIds.has(x.id)) : [];
+    const trip = this.state.trip;
+    const currentId = String(trip.tripId || '').trim() || genId('trip');
+    if (!trip.tripId) trip.tripId = currentId;
+    if (!list.length) {
+      // 첫 실행(시드) 또는 기존 단일 여행 데이터 → 지금 데이터를 첫 여행으로 등록
+      this.activeTripId = currentId;
+      this.trips = [];
+      await this._saveActiveSnapshot();
+      return;
+    }
+    let active = list.find((e) => e.id === reg.activeTripId) || list.find((e) => e.id === currentId) || list[0];
+    if (active.id !== currentId) {
+      // 엔티티 저장소의 현재 여행이 레지스트리의 활성 여행과 다르면 활성 여행 스냅샷을 읽어 맞춘다
+      const snap = snapshots.find((s) => s.id === active.id);
+      const v = snap && snap.doc ? validateImportDoc(snap.doc) : { ok: false };
+      if (v.ok) await this._loadDocInternal(v.doc, { source: 'switch', preservePhotos: true });
+    }
+    this.trips = list;
+    this.activeTripId = active.id;
+    if (this.state.trip) this.state.trip.tripId = active.id;
+    await this._saveActiveSnapshot();
+  }
+
+  /** 1일차 공항 핀 누락 보완 — 시드 stop_1_1 에 좌표가 없던 예전 저장 데이터에 공항 좌표를 채운다 */
+  async _repairSeedCoords() {
+    const airport = this.state.stops.find((s) => s && s.id === 'stop_1_1' && s.type === 'stop'
+      && (s.lat == null || s.lng == null) && String(s.title || '').includes('응우라라이 공항'));
+    if (!airport) return false;
+    const c = VERIFIED_COORDS.AIRPORT_DPS;
+    airport.lat = c.lat; airport.lng = c.lng;
+    airport.revision = (airport.revision || 0) + 1;
+    airport.updatedAt = isoNow();
+    await this._idbPut('stops', clone(airport));
+    await this._addHistory({ entityType: 'stop', entityId: airport.id, change: 'update', summary: '시드 좌표 보완: 응우라라이 공항(1번 핀)' });
+    await this._saveActiveSnapshot();
+    return true;
+  }
+
+  /** 여행 목록(최신 메타 반영) */
+  async listTrips() {
+    await this._saveActiveSnapshot();
+    return clone(this.trips);
+  }
+
+  getActiveTripId() { return this.activeTripId; }
+
+  async switchTrip(id) {
+    if (!id || id === this.activeTripId) return false;
+    const target = await this._idbGet(TRIP_STORE, id);
+    if (!target || !target.doc) throw new Error('여행을 찾을 수 없어요.');
+    await this._saveActiveSnapshot();
+    const v = validateImportDoc(target.doc);
+    if (!v.ok) throw new Error(`여행 데이터를 읽을 수 없어요: ${v.errors[0]}`);
+    this.activeTripId = id;
+    await this._loadDocInternal(v.doc, { source: 'switch', preservePhotos: true });
+    this._undoStack = [];
+    await this._saveActiveSnapshot();
+    this._notify('trip-switch');
+    return true;
+  }
+
+  async createTrip({ title, startDate = '', endDate = '' } = {}) {
+    const name = String(title || '').trim().slice(0, 80);
+    if (!name) throw new Error('여행 이름을 입력하세요.');
+    await this._saveActiveSnapshot();
+    const doc = buildNewTripDoc({ title: name, startDate, endDate, id: genId('trip') });
+    const v = validateImportDoc(doc);
+    if (!v.ok) throw new Error(v.errors[0]);
+    this.trips.push({ id: doc.tripId, title: name, startDate: doc.trip.startDate, endDate: doc.trip.endDate, updatedAt: doc.updatedAt, dayCount: doc.days.length, stopCount: 0, revision: 1 });
+    this.activeTripId = doc.tripId;
+    await this._loadDocInternal(doc, { source: 'new-trip', preservePhotos: true });
+    this._undoStack = [];
+    await this._saveActiveSnapshot();
+    this._notify('trip-switch');
+    return doc.tripId;
+  }
+
+  async duplicateTrip(id = null) {
+    const sid = id || this.activeTripId;
+    // 다른 여행을 복제하더라도 지금 보는 여행의 최신 상태를 먼저 저장해 둔다 (유실 방지)
+    await this._saveActiveSnapshot();
+    const snap = await this._idbGet(TRIP_STORE, sid);
+    if (!snap || !snap.doc) throw new Error('복제할 여행을 찾을 수 없어요.');
+    const doc = clone(snap.doc);
+    doc.tripId = genId('trip');
+    doc.trip.title = `${doc.trip.title || '여행'} (복제)`.slice(0, 80);
+    doc.revision = 1;
+    doc.updatedAt = isoNow();
+    doc.auditLog = [{ id: genId('chg'), entityType: 'trip', entityId: doc.tripId, change: 'duplicate', at: doc.updatedAt, summary: `여행 복제: ${doc.trip.title}` }];
+    const v = validateImportDoc(doc);
+    if (!v.ok) throw new Error(v.errors[0]);
+    this.trips.push({ id: doc.tripId, title: doc.trip.title, startDate: doc.trip.startDate, endDate: doc.trip.endDate, updatedAt: doc.updatedAt, dayCount: doc.days.length, stopCount: doc.stops.filter((s) => s.type !== 'note').length, revision: 1 });
+    this.activeTripId = doc.tripId;
+    await this._loadDocInternal(doc, { source: 'duplicate', preservePhotos: true });
+    this._undoStack = [];
+    await this._saveActiveSnapshot();
+    this._notify('trip-switch');
+    return doc.tripId;
+  }
+
+  async renameTrip(id, title) {
+    const name = String(title || '').trim().slice(0, 80);
+    if (!name) throw new Error('여행 이름을 입력하세요.');
+    if (id === this.activeTripId) {
+      await this.updateTrip({ title: name }, { label: '여행 이름 수정', summary: `여행 이름: ${name}` });
+      await this._saveActiveSnapshot();
+      return true;
+    }
+    const snap = await this._idbGet(TRIP_STORE, id);
+    if (!snap || !snap.doc) throw new Error('여행을 찾을 수 없어요.');
+    snap.doc.trip.title = name;
+    snap.doc.updatedAt = isoNow();
+    snap.title = name;
+    snap.updatedAt = snap.doc.updatedAt;
+    await this._idbPut(TRIP_STORE, snap);
+    const idx = this.trips.findIndex((e) => e.id === id);
+    if (idx >= 0) this.trips[idx] = { ...this.trips[idx], title: name, updatedAt: snap.doc.updatedAt };
+    await this._persistRegistry();
+    this._notify('trips');
+    return true;
+  }
+
+  async deleteTrip(id) {
+    if (this.trips.length <= 1) throw new Error('마지막 여행은 삭제할 수 없어요. 최소 1개의 여행이 필요합니다.');
+    if (!this.trips.some((e) => e.id === id)) throw new Error('여행을 찾을 수 없어요.');
+    if (id === this.activeTripId) {
+      const other = this.trips.find((e) => e.id !== id);
+      const snap = await this._idbGet(TRIP_STORE, other.id);
+      if (!snap || !snap.doc) throw new Error('다른 여행 데이터를 찾을 수 없어요.');
+      const v = validateImportDoc(snap.doc);
+      if (!v.ok) throw new Error(v.errors[0]);
+      await this._idbDelete(TRIP_STORE, id);
+      this.trips = this.trips.filter((e) => e.id !== id);
+      this.activeTripId = other.id;
+      await this._loadDocInternal(v.doc, { source: 'switch', preservePhotos: true });
+      this._undoStack = [];
+      await this._saveActiveSnapshot();
+      this._notify('trip-switch');
+      return true;
+    }
+    await this._idbDelete(TRIP_STORE, id);
+    this.trips = this.trips.filter((e) => e.id !== id);
+    await this._persistRegistry();
+    this._notify('trips');
+    return true;
   }
 
   // ----- 구독 -----
@@ -563,6 +850,56 @@ export class TripStore {
     return true;
   }
 
+  // ----- 멤버 관리 (추가 · 이름 수정 · 삭제) -----
+
+  async addMember(label) {
+    const name = String(label || '').trim().slice(0, 30);
+    if (!name) throw new Error('멤버 이름을 입력하세요.');
+    const members = [...(this.state.trip?.members || [])];
+    const personId = genId('m');
+    members.push({ personId, label: name, role: members.length ? 'editor' : 'owner' });
+    await this.updateTrip({ members }, { label: '멤버 추가', summary: `멤버 추가: ${name}` });
+    return personId;
+  }
+
+  async renameMember(personId, label) {
+    const name = String(label || '').trim().slice(0, 30);
+    if (!name) throw new Error('멤버 이름을 입력하세요.');
+    const members = [...(this.state.trip?.members || [])];
+    const idx = members.findIndex((m) => m.personId === personId);
+    if (idx < 0) throw new Error('멤버를 찾을 수 없습니다.');
+    const before = members[idx].label;
+    members[idx] = { ...members[idx], label: name };
+    await this.updateTrip({ members }, { label: '멤버 이름 수정', summary: `멤버 이름: ${before} → ${name}` });
+    return true;
+  }
+
+  /** 멤버 삭제 — 최소 1명 유지. 투표·배정·지출 분담/결제자에서도 함께 정리한다. */
+  async deleteMember(personId) {
+    const members = [...(this.state.trip?.members || [])];
+    if (members.length <= 1) throw new Error('멤버는 최소 1명 이상 있어야 해요.');
+    const target = members.find((m) => m.personId === personId);
+    if (!target) throw new Error('멤버를 찾을 수 없습니다.');
+    await this._withGroup('멤버 삭제', async () => {
+      const nextMembers = members.filter((m) => m.personId !== personId);
+      await this.updateTrip({ members: nextMembers }, { label: '멤버 삭제', summary: `멤버 삭제: ${target.label}` });
+      const votes = this.state.votes.filter((v) => v.personId === personId).map((v) => v.id);
+      for (const vid of votes) await this._write('votes', vid, null, { change: false });
+      const assigns = this.state.assignments.filter((a) => a.personId === personId).map((a) => a.id);
+      for (const aid of assigns) await this._write('assignments', aid, null, { change: false });
+      const fallbackPayer = nextMembers[0].personId;
+      for (const e of [...this.state.expenses]) {
+        const splits = (e.splits || []).filter((s) => s.personId !== personId);
+        const payerId = e.payerId === personId ? fallbackPayer : e.payerId;
+        if (payerId !== e.payerId || splits.length !== (e.splits || []).length) {
+          await this._write('expenses', e.id, { ...e, payerId, splits }, { label: '멤버 삭제 정리', summary: `지출 정리: ${e.title}` });
+        }
+      }
+      if (this.me === personId) this.me = fallbackPayer;
+    });
+    return true;
+  }
+
   // ----- Day / Variant -----
 
   async updateDay(dayId, patch, { label = '일차 수정', summary = '' } = {}) {
@@ -730,6 +1067,51 @@ export class TripStore {
     });
   }
 
+  /** 플랜 B 가 등록돼 있는지 (이름·메모·좌표 중 하나라도 있으면) */
+  hasPlanB(stop) {
+    const pb = stop && stop.planB;
+    if (!pb) return false;
+    return !!(String(pb.title || '').trim() || String(pb.memo || '').trim() || (isValidLat(pb.lat) && isValidLng(pb.lng)));
+  }
+
+  /**
+   * 대안(플랜 B)으로 변경 — 현재 일정 ↔ 대안을 스왑하고 앞뒤 구간의 경로값을 비워 재계산되게 한다.
+   * 스왑이므로 한 번 더 누르면 원래대로 돌아오고, Undo 1단계로도 복귀된다.
+   */
+  async swapPlanB(id) {
+    return this._withGroup('대안(플랜 B)으로 변경', async () => {
+      const cur = this.getStop(id);
+      if (!cur || cur.type === 'note') throw new Error('장소를 찾을 수 없습니다.');
+      if (!this.hasPlanB(cur)) throw new Error('등록된 대안이 없습니다.');
+      const pb = cur.planB || {};
+      const pbLat = isValidLat(pb.lat) ? pb.lat : null;
+      const pbLng = isValidLng(pb.lng) ? pb.lng : null;
+      const nextPlanB = { title: cur.title || '', lat: cur.lat ?? null, lng: cur.lng ?? null, memo: cur.memo || '' };
+      const next = {
+        ...cur,
+        title: String(pb.title || '').trim() || cur.title,
+        lat: pbLat,
+        lng: pbLng,
+        memo: pb.memo || '',
+        planB: nextPlanB,
+      };
+      const saved = await this._write('stops', id, next, {
+        label: '대안(플랜 B)으로 변경',
+        summary: `플랜 B 전환: ${cur.title} → ${next.title}`,
+        entityType: 'stop',
+      });
+      // 앞뒤 이동 구간의 경로 조회 값은 새 위치 기준으로 다시 계산되도록 비운다 (이동수단은 유지)
+      const legs = this.state.legs.filter((l) => l.fromStopId === id || l.toStopId === id).map(clone);
+      for (const leg of legs) {
+        if (leg.durationMin == null && leg.source == null && leg.geometry == null) continue;
+        await this._write('legs', leg.id, {
+          ...leg, durationMin: null, roadDistanceM: null, source: null, status: '미확인', geometry: null, computedAt: null,
+        }, { change: false });
+      }
+      return saved;
+    });
+  }
+
   async deleteStop(id, { label = '장소 삭제' } = {}) {
     return this._withGroup(label, async () => {
       const cur = this.getStop(id);
@@ -743,48 +1125,62 @@ export class TripStore {
     });
   }
 
-  /** 같은 대안 안에서 순서를 위/아래로 한 칸 이동 (장소+메모 공통 순서) */
+  /** 같은 대안 안에서 순서를 위/아래로 한 칸 이동 (장소+메모 공통 순서). 고정 일정은 제자리 고정 */
   async reorderStop(id, dir) {
     return this._withGroup('순서 변경', async () => {
       const cur = this.getStop(id);
       if (!cur) throw new Error('장소를 찾을 수 없습니다.');
+      if (cur.fixed) return { ok: false, reason: 'fixed' };
       const items = this.getVariantItems(cur.dayId, cur.variantId);
-      const idx = items.findIndex((s) => s.id === id);
-      const swapIdx = idx + (dir === 'up' ? -1 : 1);
-      if (idx < 0 || swapIdx < 0 || swapIdx >= items.length) return false;
-      // order 값이 겹치지 않도록 전체를 1..n 으로 재부여
+      // 유동 항목이 들어갈 수 있는 슬롯 — 고정 일정의 인덱스는 건너뛴다
+      const movableSlots = [];
+      items.forEach((it, i) => { if (!it.fixed) movableSlots.push(i); });
+      const myPos = movableSlots.findIndex((i) => items[i].id === id);
+      const swapPos = myPos + (dir === 'up' ? -1 : 1);
+      if (myPos < 0 || swapPos < 0 || swapPos >= movableSlots.length) return { ok: false, reason: 'edge' };
       const reordered = [...items];
-      [reordered[idx], reordered[swapIdx]] = [reordered[swapIdx], reordered[idx]];
+      const a = movableSlots[myPos];
+      const b = movableSlots[swapPos];
+      [reordered[a], reordered[b]] = [reordered[b], reordered[a]];
       for (let i = 0; i < reordered.length; i += 1) {
         const it = reordered[i];
         if ((it.order ?? 0) !== i + 1) {
           await this._write('stops', it.id, { ...it, order: i + 1 }, { label: '순서 변경', summary: `순서 변경: ${cur.title || cur.text || id} ${dir === 'up' ? '위로' : '아래로'}`, entityType: 'stop' });
         }
       }
-      return true;
+      return { ok: true };
     });
   }
 
-  /** 드래그: id 를 targetId 자리로 이동 (같은 일차·대안 안에서만) */
+  /** 드래그: id 를 targetId 자리로 이동 (같은 일차·대안 안에서만). 고정 일정은 제자리 지킨다 */
   async moveStopRelative(id, targetId) {
     return this._withGroup('순서 변경', async () => {
       const cur = this.getStop(id);
       const tgt = this.getStop(targetId);
-      if (!cur || !tgt || cur.dayId !== tgt.dayId || cur.variantId !== tgt.variantId || id === targetId) return false;
-      const ids = this.getVariantItems(cur.dayId, cur.variantId).map((x) => x.id);
-      const from = ids.indexOf(id);
-      const to = ids.indexOf(targetId);
-      if (from < 0 || to < 0) return false;
-      ids.splice(from, 1);
-      const insertAt = ids.indexOf(targetId) + (from < to ? 1 : 0);
-      ids.splice(insertAt, 0, id);
-      for (let i = 0; i < ids.length; i += 1) {
-        const it = this.getStop(ids[i]);
+      if (!cur || !tgt || cur.dayId !== tgt.dayId || cur.variantId !== tgt.variantId || id === targetId) return { ok: false, reason: 'invalid' };
+      if (cur.fixed) return { ok: false, reason: 'fixed' };
+      const items = this.getVariantItems(cur.dayId, cur.variantId);
+      const from = items.findIndex((x) => x.id === id);
+      const to = items.findIndex((x) => x.id === targetId);
+      if (from < 0 || to < 0) return { ok: false, reason: 'invalid' };
+      const movableSlots = [];
+      items.forEach((it, i) => { if (!it.fixed) movableSlots.push(i); });
+      const movable = items.filter((it) => !it.fixed && it.id !== id);
+      let slotFullIdx = null;
+      if (from < to) slotFullIdx = movableSlots.find((i) => i >= to);
+      else slotFullIdx = [...movableSlots].reverse().find((i) => i <= to);
+      if (slotFullIdx == null || slotFullIdx === undefined) return { ok: false, reason: 'edge' };
+      const insertAt = movableSlots.filter((i) => i < slotFullIdx).length;
+      movable.splice(insertAt, 0, cur);
+      const reordered = [...items];
+      movableSlots.forEach((slot, k) => { reordered[slot] = movable[k]; });
+      for (let i = 0; i < reordered.length; i += 1) {
+        const it = reordered[i];
         if ((it.order ?? 0) !== i + 1) {
           await this._write('stops', it.id, { ...it, order: i + 1 }, { label: '순서 변경', summary: `순서 변경: ${cur.title || cur.text || id}`, entityType: 'stop' });
         }
       }
-      return true;
+      return { ok: true };
     });
   }
 
@@ -1047,6 +1443,7 @@ export class TripStore {
       const v = validateImportDoc(entry.snapshot);
       if (!v.ok) return { ok: false, reason: '백업 스냅샷을 복원할 수 없습니다.', applied: 0, skipped: [] };
       await this._loadDocInternal(v.doc, { source: 'undo', preservePhotos: true });
+      await this._saveActiveSnapshot();
       this._notify('undo');
       return { ok: true, applied: 1, skipped: [], label: entry.label };
     }
@@ -1212,6 +1609,12 @@ export class TripStore {
     if (!v.ok) return { ok: false, errors: v.errors, warnings: v.warnings, summary: null };
     const snapshot = this.exportDoc({ includeSensitive: true, includeMemos: true, includePhotos: true });
     await this._loadDocInternal(v.doc, { source: 'import', preservePhotos: true });
+    // 다중 여행: 가져온 문서는 지금 보고 있는 여행 자리를 그대로 채운다 (활성 여행 id 유지)
+    if (this.activeTripId) {
+      this.state.trip.tripId = this.activeTripId;
+      await this._idbPut('meta', clone(this.state.trip));
+      await this._saveActiveSnapshot();
+    }
     // 전체 교체는 전체 스냅샷 Undo 로 보관
     this._undoStack.push({ label, at: isoNow(), by: this.me, ops: [], snapshot });
     if (this._undoStack.length > UNDO_LIMIT) this._undoStack.shift();
@@ -1320,6 +1723,8 @@ export class TripStore {
     if (clearPhotos) await this._idbClear(['photos']).catch(() => {});
 
     this.state = state;
+    // _idbClear 가 meta 의 'trips' 레지스트리까지 지우므로, 여행 목록이 있으면 즉시 다시 기록한다
+    if (this.trips && this.trips.length && this.activeTripId) await this._persistRegistry();
     return state;
   }
 }

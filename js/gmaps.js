@@ -14,7 +14,7 @@
 //  · 외부 Google Maps·Places 응답은 서비스 워커가 캐시하지 않는다(sw.js 교차 출처 통과 + NO_CACHE_HOSTS).
 
 import { MAPS_CONFIG, getGoogleMapsApiKey } from './maps-config.js';
-import { googleMapsSearchUrl } from './map.js';
+import { googleMapsSearchUrl, klookSearchUrl } from './map.js';
 
 export const GOOGLE_MAPS_SCRIPT_ID = 'google-maps-js-sdk';
 export const GOOGLE_MAPS_SCRIPT_BASE = 'https://maps.googleapis.com/maps/api/js';
@@ -565,6 +565,7 @@ export function buildInfoWindowHtml(marker = {}) {
     <div class="giw-actions">
       ${marker.stopId ? `<button class="btn btn-sm btn-primary" data-action="gmap-info-detail" data-id="${esc(marker.stopId)}">상세 보기</button>` : ''}
       <a class="btn btn-sm" href="${esc(mapUrl)}" target="_blank" rel="noopener">구글 지도 열기</a>
+      <a class="btn btn-sm" href="${esc(klookSearchUrl(name))}" target="_blank" rel="noopener">클룩 검색</a>
     </div>
   </div>`;
 }
@@ -863,6 +864,76 @@ export function renderGoogleMapItems({ markers = [], lines = [], previewPin = nu
 export function closeGoogleInfoWindow() {
   if (gmapInfoWindow && typeof gmapInfoWindow.close === 'function') {
     try { gmapInfoWindow.close(); } catch (e) { /* ignore */ }
+  }
+}
+
+/** 모바일 전체 화면 지도 — 해당 좌표로 이동 */
+export function panGoogleMapTo(lat, lng) {
+  if (!gmap || !Number.isFinite(lat) || !Number.isFinite(lng)) return;
+  try {
+    if (typeof gmap.panTo === 'function') gmap.panTo({ lat, lng });
+    if (typeof gmap.getZoom === 'function' && typeof gmap.setZoom === 'function' && gmap.getZoom() < 15) gmap.setZoom(15);
+  } catch (e) { /* ignore */ }
+}
+
+// ---------- 4) 길찾기 (DirectionsService · 이동수단별) ----------
+
+/**
+ * Google Maps 길찾기 조회 (가능한 경우에만).
+ * 구버전은 routes 라이브러리를 importLibrary('routes') 로 불러오고, 실패하면 결과로 알려 준다.
+ * @param {{lat:number,lng:number}} from
+ * @param {{lat:number,lng:number}} to
+ * @param {'DRIVING'|'WALKING'|'TRANSIT'} travelMode
+ * @returns {Promise<{ok:boolean, distanceM?:number, durationMin?:number, geometry?:Array, travelMode?:string, provider?:string, error?:string, code?:string}>}
+ */
+export async function queryGoogleDirections(from, to, travelMode = 'DRIVING', { timeoutMs = 8000 } = {}) {
+  const tm = ['DRIVING', 'WALKING', 'TRANSIT', 'BICYCLING'].includes(String(travelMode).toUpperCase()) ? String(travelMode).toUpperCase() : 'DRIVING';
+  if (!from || !to || !Number.isFinite(from.lat) || !Number.isFinite(from.lng) || !Number.isFinite(to.lat) || !Number.isFinite(to.lng)) {
+    return { ok: false, code: 'no-coords', error: '두 장소 모두 좌표가 있어야 경로를 조회할 수 있어요.' };
+  }
+  if (!isGoogleMapsReady()) return { ok: false, code: 'not-ready', error: 'Google Maps가 준비되지 않았어요.' };
+  const g = window.google;
+  let routesLib = null;
+  if (g && g.maps && typeof g.maps.importLibrary === 'function') {
+    try { routesLib = await g.maps.importLibrary('routes'); } catch (e) { routesLib = null; }
+  }
+  const DS = (routesLib && routesLib.DirectionsService) || (g && g.maps && g.maps.DirectionsService);
+  if (typeof DS !== 'function') return { ok: false, code: 'unsupported', error: '이 환경에서는 Google Maps 길찾기를 사용할 수 없어요.' };
+  try {
+    const service = new DS();
+    const result = await new Promise((resolve) => {
+      let settled = false;
+      const finish = (r, st) => { if (settled) return; settled = true; clearTimeout(timer); resolve({ r, st }); };
+      const timer = setTimeout(() => finish(null, 'TIMEOUT'), Math.max(1000, timeoutMs));
+      try {
+        const req = {
+          origin: { lat: from.lat, lng: from.lng },
+          destination: { lat: to.lat, lng: to.lng },
+          travelMode: tm,
+        };
+        if (tm === 'TRANSIT') req.transitOptions = { departureTime: new Date() };
+        service.route(req, (res, status) => finish(res, status));
+      } catch (e) {
+        finish(null, 'ERROR');
+      }
+    });
+    if (result.st !== 'OK' || !result.r || !result.r.routes || !result.r.routes[0]) {
+      return { ok: false, code: `directions-${result.st || 'error'}`, error: `길찾기 결과를 받지 못했어요 (${result.st || 'ERROR'}).` };
+    }
+    const route = result.r.routes[0];
+    const leg0 = (route.legs && route.legs[0]) || {};
+    const distanceM = leg0.distance && Number.isFinite(Number(leg0.distance.value)) ? Math.round(Number(leg0.distance.value)) : null;
+    const durationMin = leg0.duration && Number.isFinite(Number(leg0.duration.value)) ? Math.max(1, Math.round(Number(leg0.duration.value) / 60)) : null;
+    if (durationMin == null) return { ok: false, code: 'no-duration', error: '길찾기 소요시간이 없어요.' };
+    const path = Array.isArray(route.overview_path) ? route.overview_path : [];
+    const geometry = path.map((p) => {
+      const lat = typeof p.lat === 'function' ? p.lat() : Number(p.lat);
+      const lng = typeof p.lng === 'function' ? p.lng() : Number(p.lng);
+      return [lat, lng];
+    }).filter(([lat, lng]) => Number.isFinite(lat) && Number.isFinite(lng));
+    return { ok: true, distanceM, durationMin, geometry, travelMode: tm, provider: 'google' };
+  } catch (e) {
+    return { ok: false, code: 'directions-error', error: `길찾기 조회 실패: ${e && e.message ? e.message : e}` };
   }
 }
 

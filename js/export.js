@@ -146,7 +146,7 @@ export function buildPrintHTML(store, opts = {}) {
         if (r.index > 0) {
           const bits = [`이동 ${modeInfo.label}`, travelText];
           if (r.straightM != null) bits.push(`직선 ${formatDistance(r.straightM)}`);
-          if (r.leg && r.leg.source === 'osrm-driving') bits.push(`도로 ${formatDistance(r.leg.roadDistanceM)} (OSRM driving)`);
+          if (r.leg && (r.leg.source === 'osrm-driving' || r.leg.source === 'google-directions')) bits.push(`도로 ${formatDistance(r.leg.roadDistanceM)} (경로 조회)`);
           parts.push(`<div class="print-stop-leg">↳ ${escHtml(bits.join(' · '))}${r.stop.startTime ? '' : ''}</div>`);
         }
         if (s.address) parts.push(`<div class="print-addr">주소: ${nl2br(s.address)}</div>`);

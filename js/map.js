@@ -145,7 +145,7 @@ export async function queryOSRM(from, to) {
     writeCache(OSRM_CACHE_KEY, c);
     return { ok: true, cached: false, ...out };
   } catch (e) {
-    return { ok: false, error: `OSRM 조회 실패: ${e.message || e} — 이동시간을 '미확인'으로 두고 직접 입력하세요.` };
+    return { ok: false, error: `차량 경로 조회 실패: ${e.message || e} — 이동시간을 '미확인'으로 두고 직접 입력하세요.` };
   }
 }
 
@@ -182,6 +182,12 @@ export function googleMapsSearchUrl(lat, lng, label = '') {
     return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(label ? `${label} ` : '')}${lat},${lng}`;
   }
   return `https://www.google.com/maps/search/?api=1&query=${encodeURIComponent(label || '')}`;
+}
+
+/** 클룩(Klook) 검색 페이지 링크 — 공개 API가 없어 장소 이름 검색 링크로 연결한다 */
+export function klookSearchUrl(name) {
+  const q = String(name || '').trim();
+  return `https://www.klook.com/ko/search/result/?query=${encodeURIComponent(q)}`;
 }
 
 export function googleMapsDirectionsUrl(to, from = null, mode = 'driving') {
@@ -313,6 +319,20 @@ export function panToPreview(lat, lng) {
   if (map) map.setView([lat, lng], Math.max(map.getZoom(), 15));
 }
 
+/** 모바일 전체 화면 지도 — 해당 좌표로 이동 */
+export function focusLatLng(lat, lng) {
+  if (map && Number.isFinite(lat) && Number.isFinite(lng)) map.setView([lat, lng], Math.max(map.getZoom(), 15));
+}
+
+/** 경로 조회 결과(도로 경로)인가 — 실선 폴리라인·도로 거리 표시에 사용 */
+export function isRouteLeg(leg) {
+  if (!leg) return false;
+  const src = leg.source;
+  if (src !== 'osrm-driving' && src !== 'google-directions') return false;
+  if (src === 'osrm-driving' && (leg.mode || 'car') !== 'car') return false;
+  return Array.isArray(leg.geometry) && leg.geometry.length > 1;
+}
+
 export function tileStatus() {
   return { ...tileStats };
 }
@@ -390,12 +410,12 @@ export function buildDayMapData(store, dayId, variantId, itinerary, selectedStop
       const straightM = haversineMeters(ps.lat, ps.lng, s.lat, s.lng);
       const leg = r.leg;
       const modeInfo = LEG_MODES[leg?.mode || 'car'] || LEG_MODES.car;
-      const osrmOk = leg && leg.source === 'osrm-driving' && (leg.mode || 'car') === 'car' && Array.isArray(leg.geometry) && leg.geometry.length > 1;
+      const osrmOk = isRouteLeg(leg);
       if (osrmOk) {
         const pts = [[psFull.lat, psFull.lng], ...leg.geometry, [sFull.lat, sFull.lng]];
         lines.push({
           points: pts, solid: true, color: '#2563EB',
-          tooltip: `예상 도로 경로 · 차량 ${leg.durationMin}분 · ${formatDistance(leg.roadDistanceM)} (OSRM driving)`,
+          tooltip: `예상 도로 경로 · ${modeInfo.label} ${leg.durationMin}분 · ${formatDistance(leg.roadDistanceM)} (경로 조회)`,
         });
         byPair.set(`${prev.number}-${r.number}`, { straightM, travelMin: leg.durationMin, solid: true, mode: leg.mode });
       } else {
@@ -435,9 +455,9 @@ export function buildAllDaysMapData(store, { selectedDayId = null, selectedStopI
       });
       if (prev && Number.isFinite(prev.lat) && Number.isFinite(prev.lng)) {
         const leg = store.getLeg(prev.id, s.id);
-        const osrmOk = leg && leg.source === 'osrm-driving' && (leg.mode || 'car') === 'car' && Array.isArray(leg.geometry) && leg.geometry.length > 1;
+        const osrmOk = isRouteLeg(leg);
         if (osrmOk) {
-          lines.push({ points: [[prev.lat, prev.lng], ...leg.geometry, [s.lat, s.lng]], solid: true, color: '#2563EB', tooltip: `Day ${day.dayNum} · 예상 도로 경로(차량)` });
+          lines.push({ points: [[prev.lat, prev.lng], ...leg.geometry, [s.lat, s.lng]], solid: true, color: '#2563EB', tooltip: `Day ${day.dayNum} · 예상 도로 경로(${(LEG_MODES[leg.mode || 'car'] || LEG_MODES.car).label})` });
         } else {
           const sm = haversineMeters(prev.lat, prev.lng, s.lat, s.lng);
           lines.push({ points: [[prev.lat, prev.lng], [s.lat, s.lng]], solid: false, color: '#94A3B8', tooltip: `Day ${day.dayNum} · 직선 연결 ${formatDistance(sm)}` });
@@ -458,5 +478,9 @@ export function timeLabelOf(min) {
 export function legTravelText(leg) {
   if (!leg || leg.durationMin == null) return '미확인';
   if (leg.source === 'osrm-driving' && (leg.mode || 'car') !== 'car') return '미확인';
-  return formatDuration(leg.durationMin) + (leg.source === 'osrm-driving' ? ' (차량·OSRM)' : ' (직접 입력)');
+  if (leg.source === 'straight-walk' && (leg.mode || 'car') !== 'walk') return '미확인';
+  if (leg.source === 'osrm-driving') return formatDuration(leg.durationMin) + ' (차량 경로)';
+  if (leg.source === 'google-directions') return formatDuration(leg.durationMin) + ' (경로 조회)';
+  if (leg.source === 'straight-walk') return formatDuration(leg.durationMin) + ' (직선 추정)';
+  return formatDuration(leg.durationMin) + ' (직접 입력)';
 }

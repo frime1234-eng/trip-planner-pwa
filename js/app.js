@@ -10,6 +10,7 @@ import {
   parseTime, isValidTime, formatTimeParts, formatTimeWithDay, formatDuration, formatDistance,
   formatDateKo, formatDateTimeInTz, nowInTz, isoNow, diffDays, weekdayKo, addDays, computeItinerary,
   departByForRow, isZeroMeterDuplicate, haversineMeters, isValidLat, isValidLng, formatTime, TZ_ABBR,
+  travelModeForLegMode, isComputedLegSource, legDurationUsable,
 } from './time.js';
 import { TripStore, computeSettlement, validateImportDoc, UNDO_LIMIT } from './store.js';
 import { buildBaliSeed, buildDemoTrip } from './seed.js';
@@ -66,6 +67,11 @@ const ui = {
   revealVouchers: false,
   lastBackupAt: '',
   suppressRender: false,
+  // v1.4.0 신규 UI 상태
+  mobileMapOpen: false,
+  mobileMapStopId: null,
+  tripsCache: null,
+  mmDetail: null,
 };
 
 const esc = escHtml;
@@ -386,13 +392,14 @@ function renderTopbar() {
   const themeIcon = ui.theme === 'auto' ? '🌓' : ui.theme === 'dark' ? '🌙' : '☀️';
   el.innerHTML = `
     <div class="brand"><span class="brand-mark">🧭</span><span class="brand-name">대위의 공유 여행 플래너</span></div>
-    <button class="trip-title-btn" data-action="open-trip-edit" title="여행 정보 수정">${esc(trip.title || '여행')}</button>
+    <button class="trip-title-btn trip-chip" data-action="open-trips" title="여행 목록 — 전환 · 새 여행 · 복제 · 이름 수정 · 삭제">✈️ ${esc(trip.title || '여행')} ▾</button>
     <nav class="top-tabs" aria-label="주요 화면">
       ${VIEWS.map((v) => `<button class="top-tab${ui.view === v.id ? ' is-active' : ''}" data-action="nav-view" data-view="${v.id}">${v.label}</button>`).join('')}
     </nav>
     <div class="top-spacer"></div>
     <div class="top-actions">
       <span class="pill ${isOnline() ? 'pill-ok' : 'pill-warn'}" title="Phase 1은 기기 로컬 저장만 사용합니다">${isOnline() ? '● 온라인' : '◌ 오프라인'}</span>
+      <button class="icon-btn top-member-btn" data-action="open-members" title="멤버 관리 (추가 · 이름 수정 · 삭제)" aria-label="멤버 관리">👥</button>
       <select class="top-select" data-change="set-me" title="나(기록자) 선택">
         ${members.map((m) => `<option value="${esc(m.personId)}"${m.personId === ui.me ? ' selected' : ''}>${esc(m.label)}</option>`).join('')}
       </select>
@@ -624,7 +631,16 @@ function renderTodayView() {
     </div>`);
 
   parts.push('</div>');
+  parts.push(`<div class="hint today-brand-footer" style="text-align:center;padding:6px 0 18px">대위의 공유 여행 플래너 · v${esc(APP_VERSION)}</div>`);
   return parts.join('');
+}
+
+/** 일정 색 구분 범례 — js/schema.js 의 CATS 색상·라벨을 그대로 쓴다 */
+function renderCatLegend() {
+  return `<div class="cat-legend" aria-label="일정 색 구분">${CAT_ORDER.map((c) => {
+    const cat = CATS[c];
+    return `<span class="cat-legend-item" data-cat="${c}"><span class="cat-dot" style="background:${cat.color}"></span>${cat.icon} ${esc(cat.label)}</span>`;
+  }).join('')}</div>`;
 }
 
 function offlineReadiness() {
@@ -714,6 +730,9 @@ function renderPlanView() {
       ${notAdopted ? '<div class="variant-note">미채택 대안을 보는 중이에요 — PDF·ICS·AI 내보내기에는 채택안만 반영됩니다.</div>' : ''}
     </div>`);
 
+  // 카테고리 색 구분 범례 (schema.js CATS 와 100% 동일)
+  parts.push(renderCatLegend());
+
   if (conflictSummary.length) {
     parts.push(`<div class="notice notice-${conflictSummary.some((c) => c.level === 'danger') ? 'danger' : 'warn'} day-conflict">${conflictSummary.map((c) => esc(c.text)).join('<br>')}</div>`);
   }
@@ -774,8 +793,15 @@ function renderPlanView() {
       <div class="${rowCls}">
         <div class="tl-rail"><span class="tl-badge" style="background:${cat.color}">${row.number}</span></div>
         <div>
-          <article class="card${ui.selectedStopId === s.id ? ' is-selected' : ''}" data-action="open-stop" data-id="${s.id}" ${edit ? 'draggable="true"' : ''}>
+          ${!edit ? `<article class="card card-slim${ui.selectedStopId === s.id ? ' is-selected' : ''}" data-action="open-stop" data-id="${s.id}" title="눌러서 상세 보기 (시간·메모·연락처는 상세 시트에서 확인)">
             <div class="card-top">
+              <span class="cat-dot" style="background:${cat.color}"></span>
+              <div class="card-title">${esc(s.title)}</div>
+              ${s.fixed ? '<span class="pill pill-blue">🔒 고정</span>' : ''}
+            </div>
+          </article>` : `<article class="card${ui.selectedStopId === s.id ? ' is-selected' : ''}" data-action="open-stop" data-id="${s.id}" draggable="true">
+            <div class="card-top">
+              <span class="cat-dot" style="background:${cat.color}"></span>
               <div class="card-title">${esc(s.title)}</div>
               ${s.fixed ? '<span class="pill pill-blue">🔒 고정</span>' : ''}
               ${s.duplicateFlag ? `<span class="pill pill-warn">${esc(s.duplicateFlag)}</span>` : ''}
@@ -799,18 +825,18 @@ function renderPlanView() {
             </div>
             ${conflictHtml}
             ${photos.length ? `<div class="card-thumbs">${photos.slice(0, 4).map((p) => `<img src="${p.dataUrl}" alt="사진">`).join('')}</div>` : ''}
-            ${edit ? `
             <div class="card-edit-row">
               <span class="drag-handle" draggable="true" data-action="noop" title="끌어서 순서 변경">⋮⋮</span>
-              <button class="btn btn-sm" data-action="move-up" data-id="${s.id}" ${idx === 0 ? 'disabled' : ''} title="위로">▲</button>
-              <button class="btn btn-sm" data-action="move-down" data-id="${s.id}" ${isLastItem ? 'disabled' : ''} title="아래로">▼</button>
+              <button class="btn btn-sm" data-action="move-up" data-id="${s.id}" ${idx === 0 ? 'disabled' : ''} title="위로 (고정 일정은 건너뜀)">▲</button>
+              <button class="btn btn-sm" data-action="move-down" data-id="${s.id}" ${isLastItem ? 'disabled' : ''} title="아래로 (고정 일정은 건너뜀)">▼</button>
+              <button class="btn btn-sm ${s.fixed ? 'btn-primary' : ''}" data-action="toggle-fixed" data-id="${s.id}" title="고정 일정은 순서 이동 시 제자리를 지켜요">${s.fixed ? '🔒 고정' : '🔓 고정'}</button>
               <select class="select select-sm" data-change="move-day" data-id="${s.id}" title="다른 날짜로 이동">
                 <option value="">날짜 이동…</option>
                 ${days.filter((d) => d.id !== day.id).map((d) => `<option value="${d.id}">Day ${d.dayNum} · ${esc(formatDateKo(d.date))}${d.label ? ` (${esc(d.label)})` : ''}</option>`).join('')}
               </select>
               <button class="btn btn-sm btn-danger" data-action="delete-stop" data-id="${s.id}">삭제</button>
-            </div>` : ''}
-          </article>
+            </div>
+          </article>`}
         </div>
       </div>`);
     prevStop = it;
@@ -825,9 +851,12 @@ function renderPlanView() {
   parts.push('</div>'); // timeline
   parts.push('</section>'); // timeline-panel
 
-  // 지도 패널
+  // 지도 패널 (데스크톱 좌우 분할 · 모바일은 CSS 로 숨기고 플로팅 전체 화면 지도 사용)
   parts.push(renderMapPanel(ctx));
   parts.push('</div>'); // plan-layout
+  // 모바일 플로팅 🗺 지도 보기 버튼 + 전체 화면 지도 오버레이
+  parts.push('<button class="btn btn-primary mobile-map-fab" data-action="mobile-map-open" title="지도를 전체 화면으로 보기">🗺 지도 보기</button>');
+  if (ui.mobileMapOpen) parts.push(renderMobileMapOverlay(ctx));
   return parts.join('');
 }
 
@@ -840,7 +869,7 @@ function summarizeConflicts(rows) {
   if (delays.length) out.push({ level: 'danger', text: `🚨 ${delays.map((r) => `${r.number}. ${r.stop.title} ${r.conflict.message}`).join(' / ')}` });
   if (pushed.length) out.push({ level: 'warn', text: `⚠ ${pushed.map((r) => `${r.number}. ${r.stop.title} ${r.conflict.message}`).join(' / ')}` });
   if (tight.length) out.push({ level: 'warn', text: `⏳ ${tight.map((r) => `${r.number}. ${r.stop.title} ${r.conflict.message}`).join(' / ')}` });
-  if (unknown.length) out.push({ level: 'warn', text: `❔ 이동시간 미확인 ${unknown.length}건 — 구간의 '분' 칸에 직접 입력하거나 차량이면 OSRM 조회를 눌러 주세요.` });
+  if (unknown.length) out.push({ level: 'warn', text: `❔ 이동시간 미확인 ${unknown.length}건 — 구간의 '분' 칸에 직접 입력하거나 '🛣 경로 조회'를 눌러 주세요.` });
   return out;
 }
 
@@ -848,19 +877,25 @@ function renderLegBlock(prevStop, curStop, row) {
   const leg = row.leg;
   const mode = leg?.mode || 'car';
   const modeInfo = LEG_MODES[mode] || LEG_MODES.car;
+  const travelMode = travelModeForLegMode(mode);
   const straightM = haversineMeters(prevStop.lat, prevStop.lng, curStop.lat, curStop.lng);
   const straightText = straightM == null ? '좌표 없음' : `직선 ${formatDistance(straightM)}`;
   const zero = straightM != null && straightM <= 1;
-  const osrmValid = leg && leg.source === 'osrm-driving' && mode === 'car' && leg.durationMin != null;
+  const usable = legDurationUsable(leg, mode);
+  const routeOk = usable && MapApi.isRouteLeg(leg);
   let travelBadge = '<span class="pill pill-muted">이동시간 미확인</span>';
-  if (osrmValid) travelBadge = `<span class="pill pill-blue">차량 ${esc(formatDuration(leg.durationMin))} · 예상 도로 경로 (OSRM driving${leg.roadDistanceM ? ` ${esc(formatDistance(leg.roadDistanceM))}` : ''})</span>`;
-  else if (leg && leg.durationMin != null && !(leg.source === 'osrm-driving' && mode !== 'car')) travelBadge = `<span class="pill pill-ok">${esc(modeInfo.label)} ${esc(formatDuration(leg.durationMin))} · 직접 입력</span>`;
+  if (routeOk) {
+    travelBadge = `<span class="pill pill-blue">${esc(modeInfo.label)} ${esc(formatDuration(leg.durationMin))} · 예상 경로${leg.roadDistanceM ? ` ${esc(formatDistance(leg.roadDistanceM))}` : ''}</span>`;
+  } else if (leg && leg.durationMin != null && usable) {
+    const srcLabel = leg.source === 'straight-walk' ? '직선 추정' : ((leg.source === 'google-directions' || leg.source === 'osrm-driving') ? '경로 조회' : '직접 입력');
+    travelBadge = `<span class="pill pill-ok">${esc(modeInfo.label)} ${esc(formatDuration(leg.durationMin))} · ${esc(srcLabel)}</span>`;
+  }
 
   const from = prevStop.id;
   const to = curStop.id;
-  const isLast = false;
+  const routeLink = MapApi.googleMapsDirectionsUrl({ lat: curStop.lat, lng: curStop.lng, address: curStop.address, title: curStop.title }, { lat: prevStop.lat, lng: prevStop.lng }, travelMode);
   return `
-    <div class="tl-leg${isLast ? ' is-last' : ''}">
+    <div class="tl-leg">
       <div class="tl-rail"><span class="tl-leg-marker">${modeInfo.icon}</span></div>
       <div class="leg-card">
         <span class="leg-main">${modeInfo.icon} ${esc(modeInfo.label)}</span>
@@ -868,14 +903,76 @@ function renderLegBlock(prevStop, curStop, row) {
         ${travelBadge}
         ${zero ? '<span class="leg-zero">0m · 같은 좌표 (재방문이면 유지, 중복이면 삭제 — 자동 삭제 안 함)</span>' : ''}
         <span class="leg-edit">
-          <select class="select select-sm" data-change="leg-mode" data-from="${from}" data-to="${to}" title="이동수단">
+          <select class="select select-sm" data-change="leg-mode" data-from="${from}" data-to="${to}" title="이동수단 (차량 / 도보 / 대중교통)">
             ${Object.entries(LEG_MODES).map(([k, v]) => `<option value="${k}"${k === mode ? ' selected' : ''}>${v.icon} ${v.label}</option>`).join('')}
           </select>
-          <input class="input input-sm" type="number" min="0" max="1440" step="1" placeholder="분" data-change="leg-time" data-from="${from}" data-to="${to}" value="${leg && leg.durationMin != null && !(leg.source === 'osrm-driving' && mode !== 'car') ? leg.durationMin : ''}" title="이동시간 직접 입력(분) — 직접 입력은 차량이 아닌 이동수단에도 쓸 수 있어요">
-          ${mode === 'car' ? `<button class="btn btn-sm" data-action="leg-osrm" data-from="${from}" data-to="${to}" title="OSRM 공개 서버 · driving 프로필만 · 수동 조회 + 캐시">🛣 OSRM 조회</button>` : ''}
+          <input class="input input-sm" type="number" min="0" max="1440" step="1" placeholder="분" data-change="leg-time" data-from="${from}" data-to="${to}" value="${leg && leg.durationMin != null && usable ? leg.durationMin : ''}" title="이동시간 직접 입력(분)">
+          <button class="btn btn-sm" data-action="leg-route" data-from="${from}" data-to="${to}" title="이동수단에 맞춤 경로 조회 (Google 길찾기 → 차량은 대체 경로, 도보는 직선 추정)">🛣 경로 조회</button>
+          <a class="btn btn-sm btn-ghost" href="${esc(routeLink)}" target="_blank" rel="noopener" title="Google Maps 길찾기 열기">🧭 길찾기</a>
           ${leg && leg.durationMin != null ? `<button class="btn btn-sm btn-ghost" data-action="leg-clear" data-from="${from}" data-to="${to}" title="미확인으로 되돌리기">✕</button>` : ''}
         </span>
       </div>
+    </div>`;
+}
+
+/** 모바일 전체 화면 지도 오버레이 — 검색 · 번호 핀/동선 · 하단 일정 순서 카드 가로 스와이프 */
+function renderMobileMapOverlay(ctx) {
+  const day = ctx.day;
+  const diagramOn = isDiagramOn();
+  const googleOn = hasGoogleMapActive();
+  const s = ui.search;
+  const rows = ctx.rows;
+  const resultsHtml = (s.open && (s.results.length || s.error || s.loading || s.note)) ? `
+    <div class="map-search-results mm-results">
+      ${s.loading ? `<div class="sr-item muted">${googleOn ? '검색 중… (Google 장소 검색 · 버튼/Enter로만 조회)' : '검색 중… (OpenStreetMap 검색 · 초당 1회 제한)'}</div>` : ''}
+      ${s.note ? `<div class="sr-item sr-note">${esc(s.note)}</div>` : ''}
+      ${s.error ? `<div class="sr-item"><div class="sr-addr">${esc(s.error)}</div></div>` : ''}
+      ${s.results.map((r, i) => {
+        const meta = ratingLine(r);
+        return `<div class="sr-item mm-result" data-index="${i}">
+          <div class="sr-name">${esc(r.name)}${r.source === 'google' ? ' <span class="pill pill-blue">Google</span>' : ''}</div>
+          ${(meta || r.primaryType) ? `<div class="sr-meta">${esc([meta, r.primaryType].filter(Boolean).join(' · '))}</div>` : ''}
+          <div class="sr-addr">${esc(r.displayName)} · ${r.lat.toFixed(5)}, ${r.lng.toFixed(5)}</div>
+          <div class="sr-actions">
+            <button class="btn btn-sm" data-action="mm-pick-result" data-index="${i}">지도에서 보기</button>
+            ${r.source === 'google' ? `<button class="btn btn-sm" data-action="mm-detail-result" data-index="${i}">상세 보기</button>` : ''}
+            <button class="btn btn-sm btn-primary" data-action="mm-add-result" data-index="${i}">＋ 일정에 추가</button>
+            <a class="btn btn-sm" href="${esc(MapApi.klookSearchUrl(r.name))}" target="_blank" rel="noopener">🔎 클룩에서 찾기</a>
+          </div>
+        </div>`;
+      }).join('')}
+      ${(!s.loading && !s.error && s.open && !s.results.length && !s.note) ? '<div class="sr-item muted">검색 결과가 없어요 — 장소 이름을 바꿔 다시 검색해 보세요.</div>' : ''}
+    </div>` : '';
+  const cards = rows.map((r, i) => {
+    const stop = r.stop;
+    const cat = CATS[stop.cat] || CATS.etc;
+    return `<button class="mm-card${ui.mobileMapStopId === stop.id || ui.selectedStopId === stop.id ? ' is-active' : ''}" data-action="mm-focus" data-id="${esc(stop.id)}" data-index="${i}">
+      <span class="num-badge" style="background:${cat.color}">${r.number}</span>
+      <span class="mm-card-main"><span class="mm-card-title">${esc(stop.title)}</span><span class="mm-card-time">${r.plannedStartMin != null ? esc(formatTime(r.plannedStartMin)) : '시각 미정'}${stop.fixed ? ' · 🔒' : ''}</span></span>
+    </button>`;
+  }).join('');
+  return `
+    <div id="mobile-map-overlay" class="mobile-map-overlay" role="dialog" aria-modal="true" aria-label="전체 화면 지도">
+      <div class="mm-head">
+        <button class="btn btn-sm btn-primary" data-action="mobile-map-close">← 일정 목록</button>
+        <div class="mm-title">🗺 Day ${day.dayNum} 지도 · ${esc(day.label || formatDateKo(day.date))}</div>
+        <span class="pill ${googleOn ? 'pill-blue' : 'pill-muted'}">${googleOn ? 'Google Maps 한국어' : 'OpenStreetMap'}</span>
+      </div>
+      <div class="mm-search">
+        <div class="map-search-row">
+          <input class="input mm-search-input" type="search" placeholder="${googleOn ? '장소 이름 검색 (Google 장소 검색 · 버튼/Enter로만 조회)' : '장소 이름 검색 (버튼/Enter로만 조회)'}" value="${esc(s.query || '')}" data-enter="map-search" data-bind="searchQuery" autocomplete="off" enterkeyhint="search">
+          <button class="btn btn-sm btn-primary" data-action="map-search">검색</button>
+        </div>
+        ${resultsHtml}
+        ${ui.mmDetail ? renderPlaceDetailHtml(ui.mmDetail) : ''}
+        ${ui.previewPin ? `<div class="map-preview-bar"><span>📍 임시 핀: <strong>${esc(String(ui.previewPin.lat))}, ${esc(String(ui.previewPin.lng))}</strong>${ui.previewPin.title ? ` · ${esc(ui.previewPin.title)}` : ''}</span><button class="btn btn-sm btn-primary" data-action="preview-add">이 위치 추가</button><button class="btn btn-sm" data-action="preview-cancel">취소</button></div>` : ''}
+        ${renderCatLegend()}
+      </div>
+      <div class="mm-map-wrap">
+        <div id="mm-map-canvas" class="mm-map-canvas"${diagramOn ? ' hidden' : ''}></div>
+        <div id="mm-diagram-slot" class="map-diagram-wrap"${diagramOn ? '' : ' hidden'}>${diagramOn ? buildDayDiagramHtml(ctx) : ''}</div>
+      </div>
+      <div class="mm-carousel" id="mm-carousel" aria-label="일정 순서 카드 (가로 스와이프)">${cards || '<div class="hint" style="padding:12px">이 날은 장소가 없어요.</div>'}</div>
     </div>`;
 }
 
@@ -907,6 +1004,7 @@ function renderMapPanel(ctx) {
           <div class="sr-name">${esc(r.name)}${r.source === 'google' ? ' <span class="pill pill-blue">Google</span>' : ''}</div>
           ${(meta || r.primaryType) ? `<div class="sr-meta">${esc([meta, r.primaryType].filter(Boolean).join(' · '))}</div>` : ''}
           <div class="sr-addr">${esc(r.displayName)} · ${r.lat.toFixed(5)}, ${r.lng.toFixed(5)}</div>
+          <div class="sr-actions"><a class="btn btn-sm" href="${esc(MapApi.klookSearchUrl(r.name))}" target="_blank" rel="noopener">🔎 클룩에서 찾기</a></div>
         </div>`;
       }).join('')}
       ${(!s.loading && !s.error && s.open && !s.results.length && !s.note) ? '<div class="sr-item muted">검색 결과가 없어요 — 지도 핀 찍기·좌표 직접 입력·구글 맵스 링크로 등록하세요.</div>' : ''}
@@ -923,8 +1021,8 @@ function renderMapPanel(ctx) {
     ? 'Google 장소 검색 (Places API New · 버튼/Enter로만 조회 · 상세 정보는 결과의 「상세 보기」를 눌렀을 때만 요청) · 개인 주소·예약정보는 검색어에 넣지 마세요.'
     : `${SEARCH_LIMITATION_NOTICE} · Nominatim 공개 서버(초당 1회 제한, 결과 캐시) · 개인 주소·예약정보는 검색어에 넣지 마세요.`;
   const attribution = googleOn
-    ? '지도 © Google · 온라인 전용 · 점선 = 직선 연결, 실선 = OSRM 차량 예상 경로(driving) · 핀을 누르면 장소 정보창이 열립니다'
-    : '지도 © OpenStreetMap contributors · 온라인 전용(타일 오프라인 저장 없음) · 점선 = 직선 연결, 실선 = OSRM 차량 예상 경로(driving) · 핀을 누르면 장소 상세가 열립니다';
+    ? '지도 © Google · 온라인 전용 · 점선 = 직선 연결, 실선 = 경로 조회 결과 · 핀을 누르면 장소 정보창이 열립니다'
+    : '지도 © OpenStreetMap contributors · 온라인 전용(타일 오프라인 저장 없음) · 점선 = 직선 연결, 실선 = 경로 조회 결과 · 핀을 누르면 장소 상세가 열립니다';
 
   return `
     <section class="map-panel${ui.mapCollapsed ? ' is-collapsed' : ''}" id="map-panel">
@@ -974,8 +1072,8 @@ function buildDayDiagramHtml(ctx) {
     const r = rows[i];
     const prev = rows[i - 1];
     const mode = LEG_MODES[r.leg?.mode || 'car'] || LEG_MODES.car;
-    const osrm = r.leg?.source === 'osrm-driving' && (r.leg?.mode || 'car') === 'car';
-    const travelText = r.travelUnknown ? '이동시간 미확인' : (r.travelMin === 0 ? '이동 없음' : `${formatDuration(r.travelMin)} ${osrm ? '차량·OSRM' : '직접 입력'}`);
+    const osrm = MapApi.isRouteLeg(r.leg);
+    const travelText = r.travelUnknown ? '이동시간 미확인' : (r.travelMin === 0 ? '이동 없음' : `${formatDuration(r.travelMin)} ${osrm ? `${mode.label} 경로` : (r.leg?.source === 'straight-walk' ? '직선 추정' : '직접 입력')}`);
     legs.push({ fromNumber: prev.number, toNumber: r.number, straightText: r.straightM != null ? formatDistance(r.straightM) : '', travelText, icon: mode.icon, solid: osrm });
   }
   if (!stops.length) return '<div class="empty-state">이 날은 장소가 없어 순서도를 그릴 수 없어요.</div>';
@@ -1003,11 +1101,11 @@ function buildAllDiagramHtml() {
         conflict: r.conflict && (r.conflict.type === 'delay' || r.conflict.type === 'tight') ? `⚠ ${r.conflict.message}` : '',
       });
       if (prevNum != null) {
-        const osrm = r.leg?.source === 'osrm-driving' && (r.leg?.mode || 'car') === 'car';
+        const osrm = MapApi.isRouteLeg(r.leg);
         legs.push({
           fromNumber: prevNum, toNumber: `${day.dayNum}·${r.number}`,
           straightText: r.straightM != null ? formatDistance(r.straightM) : '',
-          travelText: r.travelUnknown ? '이동시간 미확인' : `${formatDuration(r.travelMin)} ${osrm ? '차량·OSRM' : '직접 입력'}`,
+          travelText: r.travelUnknown ? '이동시간 미확인' : `${formatDuration(r.travelMin)} ${osrm ? '경로 조회' : (r.leg?.source === 'straight-walk' ? '직선 추정' : '직접 입력')}`,
           icon: (LEG_MODES[r.leg?.mode || 'car'] || LEG_MODES.car).icon, solid: osrm,
         });
       }
@@ -1037,13 +1135,59 @@ function highlightStopCard(stopId) {
   }
 }
 
+function focusMapToStop(stopId) {
+  const stop = store.getStop(stopId);
+  if (!stop || !Number.isFinite(stop.lat) || !Number.isFinite(stop.lng)) return false;
+  ui.mobileMapStopId = stopId;
+  if (hasGoogleMapActive()) GMapApi.panGoogleMapTo(stop.lat, stop.lng);
+  else MapApi.focusLatLng(stop.lat, stop.lng);
+  return true;
+}
+
+/** 모바일 지도 하단 일정 카드 가로 스크롤 → 가운데 카드의 핀으로 자동 이동 */
+function bindMobileMapCarousel() {
+  const car = document.getElementById('mm-carousel');
+  if (!car || car.dataset.bound === '1') return;
+  car.dataset.bound = '1';
+  let timer = null;
+  car.addEventListener('scroll', () => {
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      const cards = Array.from(car.querySelectorAll('.mm-card'));
+      if (!cards.length) return;
+      const mid = car.scrollLeft + (car.clientWidth || 0) / 2;
+      let best = cards[0]; let bestD = Infinity;
+      for (const c of cards) {
+        const center = (c.offsetLeft || 0) + (c.offsetWidth || 0) / 2;
+        const d = Math.abs(center - mid);
+        if (d < bestD) { bestD = d; best = c; }
+      }
+      if (best && best.dataset.id && best.dataset.id !== (ui.mobileMapStopId || ui.selectedStopId)) {
+        focusMapToStop(best.dataset.id);
+        cards.forEach((c) => c.classList.toggle('is-active', c === best));
+      }
+    }, 120);
+  });
+}
+
 function afterRenderPlan() {
-  const slot = document.getElementById('map-canvas-slot');
+  const overlayOpen = !!ui.mobileMapOpen;
+  if (overlayOpen) bindMobileMapCarousel();
+  const narrow = typeof window !== 'undefined' && window.innerWidth < 860;
+  // 모바일에서는 일정 화면의 지도 패널을 숨기므로(전체 화면 지도 사용) 지도 엔진을 마운트하지 않는다
+  if (narrow && !overlayOpen) {
+    MapApi.destroyMap();
+    GMapApi.destroyGoogleMap();
+    activeMapEngine = null;
+    lastMapFitKey = '';
+    return;
+  }
+  const slot = document.getElementById(overlayOpen ? 'mm-map-canvas' : 'map-canvas-slot');
   if (!slot) return;
   const diagramOn = isDiagramOn();
   const ctx = dayContext(ui.dayId);
   if (diagramOn) {
-    if (mapCanvasEl && mapCanvasEl.parentNode) mapCanvasEl.parentNode.removeChild(mapCanvasEl);
+    if (!overlayOpen && mapCanvasEl && mapCanvasEl.parentNode) mapCanvasEl.parentNode.removeChild(mapCanvasEl);
     return;
   }
   if (!ctx) return;
@@ -1057,9 +1201,16 @@ function afterRenderPlan() {
     mapCanvasEl = null;
     lastMapFitKey = '';
   }
-  const canvas = ensureMapCanvasEl();
-  slot.hidden = false;
-  if (canvas.parentNode !== slot) slot.appendChild(canvas);
+  // 전체 화면 지도는 #mm-map-canvas 자체를, 데스크톱은 재사용 캔버스를 슬롯에 넣는다
+  let canvas;
+  if (overlayOpen) {
+    canvas = slot;
+    slot.hidden = false;
+  } else {
+    canvas = ensureMapCanvasEl();
+    slot.hidden = false;
+    if (canvas.parentNode !== slot) slot.appendChild(canvas);
+  }
   activeMapEngine = engine;
 
   const cbs = {
@@ -1094,7 +1245,7 @@ function afterRenderPlan() {
         // API 는 로드됐지만 지도 생성에 실패 — 무료 OpenStreetMap 으로 폴백
         ui.mapEngine = { active: 'leaflet', status: 'error', error: 'Google 지도를 표시하지 못해 무료 OpenStreetMap 지도로 전환했어요.', code: 'mount-error' };
         activeMapEngine = null;
-        if (canvas.parentNode) canvas.parentNode.removeChild(canvas);
+        if (!overlayOpen && canvas.parentNode) canvas.parentNode.removeChild(canvas);
         mapCanvasEl = null;
         lastMapFitKey = '';
         toast(ui.mapEngine.error, 'danger', 5000);
@@ -1109,10 +1260,12 @@ function afterRenderPlan() {
     lastMapFitKey = '';
   }
 
-  const data = ui.mapScope === 'all'
-    ? MapApi.buildAllDaysMapData(store, { selectedDayId: ui.dayId, selectedStopId: ui.selectedStopId })
-    : MapApi.buildDayMapData(store, ctx.day.id, ctx.variant.id, ctx.rows, ui.selectedStopId);
-  const fitKey = `${engine}|${ui.dayId}|${ui.mapScope}|${ctx.variant.id}|${ui.mapVersion}`;
+  const selectedId = overlayOpen ? (ui.mobileMapStopId || ui.selectedStopId) : ui.selectedStopId;
+  const scope = overlayOpen ? 'day' : ui.mapScope;
+  const data = scope === 'all'
+    ? MapApi.buildAllDaysMapData(store, { selectedDayId: ui.dayId, selectedStopId: selectedId })
+    : MapApi.buildDayMapData(store, ctx.day.id, ctx.variant.id, ctx.rows, selectedId);
+  const fitKey = `${engine}|${overlayOpen ? 'mm' : 'main'}|${ui.dayId}|${scope}|${ctx.variant.id}|${ui.mapVersion}`;
   const needFit = fitKey !== lastMapFitKey || !!ui.previewPin;
   if (engine === 'google') {
     GMapApi.renderGoogleMapItems({ markers: data.markers, lines: data.lines, previewPin: ui.previewPin, fit: needFit, fitKey });
@@ -1499,12 +1652,15 @@ function renderShareView() {
         <div class="status-tile"><div class="st-num" style="color:${ready.missingPhotos ? 'var(--warn)' : 'inherit'}">${ready.missingPhotos}</div><div class="st-lbl">누락 첨부 (참조 ${ready.referencedPhotos}개 중)</div></div>
       </div>
       <dl class="kv mt-12">
-        <dt>연결 상태</dt><dd>${ready.online ? '● 온라인 — 지도 타일·검색·OSRM 사용 가능' : '◌ 오프라인 — 지도는 순서도로 대체, 일정·주소·PDF는 그대로 사용'}</dd>
+        <dt>연결 상태</dt><dd>${ready.online ? '● 온라인 — 지도 타일·장소 검색·경로 조회 사용 가능' : '◌ 오프라인 — 지도는 순서도로 대체, 일정·주소·PDF는 그대로 사용'}</dd>
         <dt>서비스 워커</dt><dd>${ready.swSupported ? (ready.swReady ? '앱 셸 캐시됨 (오프라인 열기 가능)' : '등록 대기 중 — HTTPS(localhost 포함)에서 새로고침하면 활성화') : '이 브라우저는 서비스 워커를 지원하지 않습니다'}</dd>
         <dt>마지막 변경</dt><dd>${esc(formatDateTimeInTz(trip.updatedAt, trip.homeTz))} KST · revision ${esc(String(trip.revision || 0))}</dd>
         <dt>최근 백업</dt><dd>${ui.lastBackupAt ? `${esc(formatDateTimeInTz(ui.lastBackupAt, trip.homeTz))} KST` : '없음 — 위 「JSON 다운로드」로 받아 두세요'}</dd>
       </dl>
       <div class="notice notice-warn mt-12">출발 전 점검: ① 최신 일정표 PDF를 별도 파일로 보관 ② JSON 개인 백업 다운로드 ③ 비행기 모드에서 앱을 완전히 닫았다 다시 열어 일정·주소가 보이는지 확인. 브라우저 저장 정리·기기 분실에 대비해 PDF와 JSON 둘 다 남겨 두세요.</div>
+      <div class="flex gap-8 flex-wrap mt-8">
+        <button class="btn" data-action="open-members">👥 멤버 관리 (추가 · 이름 수정 · 삭제)</button>
+      </div>
       <div class="hint mt-8">누락 첨부는 다른 기기에서 내보낸 JSON을 복원했을 때 사진 파일이 기기에 없어서 생깁니다. 해당 장소 사진 탭에서 다시 올려 주세요.</div>
     </div>`);
 
@@ -1563,6 +1719,11 @@ function renderSheet() {
   if (!root) return;
   if (!ui.sheet) { root.hidden = true; root.innerHTML = ''; return; }
   root.hidden = false;
+
+  // 여행 목록 시트 (다중 여행 전환·새 여행·복제·이름 수정·삭제)
+  if (ui.sheet.type === 'trips') { root.innerHTML = renderTripsSheet(); return; }
+  // 멤버 관리 시트 (추가·이름 수정·삭제)
+  if (ui.sheet.type === 'members') { root.innerHTML = renderMembersSheet(); return; }
 
   // 새 메모
   if (ui.sheet.isNewNote) {
@@ -1650,14 +1811,15 @@ function renderSheet() {
   } else if (tab === 'planB') {
     const pb = stop.planB || { title: '', lat: null, lng: null, memo: '' };
     body = `
-      <div class="notice notice-warn">플랜 B 전환·앞뒤 재계산·고정 예약 영향 미리보기는 확장 단계입니다. 지금은 대체 장소·좌표·메모 <strong>저장만</strong> 됩니다.</div>
+      <div class="notice notice-warn">플랜 B를 저장한 뒤 아래 <strong>🔁 대안으로 변경</strong> 버튼을 누르면 현재 일정과 대안이 서로 바뀌고 앞뒤 이동시간이 다시 계산돼요. (↶ 되돌리기 가능 · 한 번 더 누르면 원래대로)</div>
       <div class="field mt-12"><label>대체 장소 이름</label><input class="input" id="pb-title" value="${esc(pb.title || '')}" maxlength="120"></div>
       <div class="field-row">
         <div class="field"><label>위도</label><input class="input" type="number" step="any" id="pb-lat" value="${pb.lat != null ? esc(String(pb.lat)) : ''}"></div>
         <div class="field"><label>경도</label><input class="input" type="number" step="any" id="pb-lng" value="${pb.lng != null ? esc(String(pb.lng)) : ''}"></div>
       </div>
       <div class="field"><label>플랜 B 메모</label><textarea class="textarea" id="pb-memo" maxlength="1000">${esc(pb.memo || '')}</textarea></div>
-      <button class="btn btn-primary" data-action="sheet-save-planb">플랜 B 저장</button>`;
+      <button class="btn btn-primary" data-action="sheet-save-planb">플랜 B 저장</button>
+      <button class="btn" data-action="planb-switch" data-id="${stop.id}">🔁 대안으로 변경</button>`;
   }
 
   root.innerHTML = `
@@ -1676,8 +1838,81 @@ function renderSheet() {
     ? `<a class="btn btn-sm" target="_blank" rel="noopener" href="${esc(gmapUri)}">구글 지도에서 보기</a>`
     : (stop.lat != null && stop.lng != null ? `<a class="btn btn-sm" target="_blank" rel="noopener" href="${esc(MapApi.googleMapsSearchUrl(stop.lat, stop.lng, stop.title))}">구글 지도</a>` : '')}
         ${stop.lat != null && stop.lng != null ? `<a class="btn btn-sm btn-blue" target="_blank" rel="noopener" href="${esc(MapApi.googleMapsDirectionsUrl({ lat: stop.lat, lng: stop.lng }))}">길찾기</a>` : ''}
+        <a class="btn btn-sm" target="_blank" rel="noopener" href="${esc(MapApi.klookSearchUrl(stop.title))}" title="클룩에서 이 장소 검색">🔎 클룩에서 찾기</a>
+        <button class="btn btn-sm ${stop.fixed ? 'btn-primary' : ''}" data-action="toggle-fixed" data-id="${stop.id}" title="고정 일정은 순서 이동 시 제자리를 지켜요">${stop.fixed ? '🔒 고정됨' : '🔓 고정'}</button>
+        <button class="btn btn-sm" data-action="planb-switch" data-id="${stop.id}" title="현재 일정 ↔ 플랜 B 교체">🔁 대안으로 변경</button>
         ${(stop.address || (stop.lat != null && stop.lng != null)) ? `<button class="btn btn-sm" data-action="copy-address" data-id="${stop.id}">주소 복사</button>` : ''}
         ${!edit ? '<button class="btn btn-sm" data-action="enable-edit-from-sheet">편집 모드로 전환</button>' : `<button class="btn btn-sm btn-danger" data-action="delete-stop" data-id="${stop.id}">삭제</button>`}
+      </div>
+    </div>`;
+}
+
+/** 여행 목록 시트 */
+function renderTripsSheet() {
+  const list = ui.tripsCache || store.trips || [];
+  const activeId = store.getActiveTripId();
+  return `
+    <div class="sheet sheet-trips" role="dialog" aria-modal="true" aria-label="여행 목록">
+      <div class="sheet-head">
+        <div class="sheet-title">✈️ 여행 목록</div>
+        <button class="icon-btn" data-action="sheet-close">닫기 ✕</button>
+      </div>
+      <div class="sheet-body">
+        <div class="notice mb-8">여행을 바꾸면 지금 여행은 이 기기에 자동 저장되고 선택한 여행이 열려요. (이 기기 IndexedDB에만 저장 · 여러 여행 저장 가능)</div>
+        <button class="btn btn-primary btn-block" data-action="trip-new-open">＋ 새 여행 만들기</button>
+        <div class="trip-list mt-12">
+          ${list.map((t) => {
+    const isActive = t.id === activeId;
+    return `<div class="trip-item${isActive ? ' is-active' : ''}" data-trip-id="${esc(t.id)}">
+              <div class="trip-item-main">
+                <div class="trip-item-title">${isActive ? '✓ ' : ''}${esc(t.title || '여행')}</div>
+                <div class="hint">${esc(t.startDate || '날짜 미정')}${t.endDate ? ` ~ ${esc(t.endDate)}` : ''} · Day ${esc(String(t.dayCount || 0))} · 장소 ${esc(String(t.stopCount || 0))}</div>
+              </div>
+              <div class="trip-item-actions">
+                ${isActive ? '<span class="pill pill-ok">현재</span>' : `<button class="btn btn-sm btn-primary" data-action="trip-switch" data-id="${esc(t.id)}">전환</button>`}
+                <button class="btn btn-sm" data-action="trip-rename-open" data-id="${esc(t.id)}">이름 수정</button>
+                <button class="btn btn-sm" data-action="trip-duplicate" data-id="${esc(t.id)}">복제</button>
+                <button class="btn btn-sm btn-danger" data-action="trip-delete" data-id="${esc(t.id)}" ${list.length <= 1 ? 'disabled' : ''}>삭제</button>
+              </div>
+            </div>`;
+  }).join('')}
+        </div>
+        <div class="divider"></div>
+        <div class="flex gap-8 flex-wrap">
+          <button class="btn" data-action="open-trip-edit">⚙ 현재 여행 정보 수정 (제목·날짜)</button>
+          <button class="btn" data-action="open-members">👥 멤버 관리</button>
+        </div>
+      </div>
+    </div>`;
+}
+
+/** 멤버 관리 시트 */
+function renderMembersSheet() {
+  const trip = store.getTrip();
+  const members = trip?.members || [];
+  return `
+    <div class="sheet sheet-members" role="dialog" aria-modal="true" aria-label="멤버 관리">
+      <div class="sheet-head">
+        <div class="sheet-title">👥 멤버 관리</div>
+        <button class="icon-btn" data-action="sheet-close">닫기 ✕</button>
+      </div>
+      <div class="sheet-body">
+        <div class="notice mb-8">멤버를 추가·이름 수정·삭제하면 상단바 현재 멤버, 후보·투표, 체크·배정, 가계부 결제자·분담·N분의 1 정산에 바로 반영돼요. (이 기기 IndexedDB에만 저장 · 코드에 실명 없음)</div>
+        <div class="member-list">
+          ${members.map((m) => `
+            <div class="member-item" data-member-id="${esc(m.personId)}">
+              <input class="input input-sm member-label-input" data-member-input="${esc(m.personId)}" value="${esc(m.label || '')}" maxlength="30" aria-label="멤버 이름">
+              ${m.personId === ui.me ? '<span class="pill pill-accent">기록자(나)</span>' : ''}
+              <button class="btn btn-sm" data-action="member-rename" data-id="${esc(m.personId)}">이름 저장</button>
+              <button class="btn btn-sm btn-danger" data-action="member-delete" data-id="${esc(m.personId)}" ${members.length <= 1 ? 'disabled' : ''}>삭제</button>
+            </div>`).join('')}
+        </div>
+        <div class="divider"></div>
+        <div class="flex gap-6">
+          <input class="input" id="member-new-label" placeholder="새 멤버 이름 (예: 엄마)" maxlength="30" data-enter="member-add">
+          <button class="btn btn-primary" data-action="member-add">＋ 멤버 추가</button>
+        </div>
+        <div class="hint mt-8">최소 1명 이상의 멤버가 필요해요. 멤버를 삭제하면 그 멤버의 투표·배정은 지워지고, 지출 분담에서는 빠지며, 결제자였던 지출은 첫 번째 멤버로 바뀝니다.</div>
       </div>
     </div>`;
 }
@@ -1714,6 +1949,10 @@ function renderStopInfoView(stop, day) {
       <dt>플랜 B</dt><dd>${hasPb ? `${esc(pb.title || '(이름 없음)')}${pb.lat != null ? ` · ${pb.lat}, ${pb.lng}` : ''}${pb.memo ? `<div class="hint">${esc(pb.memo)}</div>` : ''}` : '—'}</dd>
     </dl>
     ${stop.duplicateFlag ? `<div class="notice notice-warn mt-12">${esc(stop.duplicateFlag)} — 같은 위치(0m) 중복 등록은 자동 삭제하지 않습니다. 재방문이면 유지, 중복이면 삭제를 선택하세요.</div>` : ''}
+    <div class="flex gap-8 flex-wrap mt-12">
+      <button class="btn btn-sm ${stop.fixed ? 'btn-primary' : ''}" data-action="toggle-fixed" data-id="${stop.id}" title="고정 일정은 순서 이동 시 제자리를 지켜요">${stop.fixed ? '🔒 고정 (해제하려면 누르기)' : '🔓 고정으로 설정'}</button>
+      <button class="btn btn-sm" data-action="planb-switch" data-id="${stop.id}" title="현재 일정 ↔ 플랜 B 교체">🔁 대안으로 변경</button>
+    </div>
     ${!ui.editMode ? '<div class="hint mt-12">정보 수정·삭제·날짜 이동·순서 변경은 <strong>편집 모드</strong>에서 할 수 있어요.</div>' : ''}`;
 }
 
@@ -1735,10 +1974,14 @@ function renderStopInfoEdit(stop) {
       <div class="field"><label>고정 예약</label><label class="checkbox-row"><input type="checkbox" id="si-fixed" ${stop.fixed ? 'checked' : ''}> 시각 고정</label></div>
     </div>
     <div class="field"><label>주소</label><textarea class="textarea" id="si-address" style="min-height:56px" maxlength="500">${esc(stop.address || '')}</textarea></div>
-    <div class="field-row">
-      <div class="field"><label>위도 (lat)</label><input class="input" type="number" step="any" id="si-lat" value="${stop.lat != null ? esc(String(stop.lat)) : ''}" placeholder="-8.5"></div>
-      <div class="field"><label>경도 (lng)</label><input class="input" type="number" step="any" id="si-lng" value="${stop.lng != null ? esc(String(stop.lng)) : ''}" placeholder="115.2"></div>
-    </div>
+    <details class="adv-coords"${stop.lat != null && stop.lng != null ? '' : ''}>
+      <summary>고급 설정 (좌표 직접 입력)</summary>
+      <div class="hint mt-4">${stop.lat != null && stop.lng != null ? `좌표 설정됨 ✓ (${esc(String(stop.lat))}, ${esc(String(stop.lng))})` : '좌표 없음 — 검색·지도 핀·구글 맵스 링크로 자동 입력할 수 있어요'}</div>
+      <div class="field-row mt-8">
+        <div class="field"><label>위도 (lat)</label><input class="input" type="number" step="any" id="si-lat" value="${stop.lat != null ? esc(String(stop.lat)) : ''}" placeholder="-8.5"></div>
+        <div class="field"><label>경도 (lng)</label><input class="input" type="number" step="any" id="si-lng" value="${stop.lng != null ? esc(String(stop.lng)) : ''}" placeholder="115.2"></div>
+      </div>
+    </details>
     <div class="field-row">
       <div class="field"><label>예약 상태</label><select class="select" id="si-bstatus">
         <option value="">(선택 안 함)</option>
@@ -1798,6 +2041,35 @@ function renderModal() {
           <div class="hint">현지 시간대: ${esc(store.getTrip().localTz)} · 한국 시간대: ${esc(store.getTrip().homeTz)} (고정)</div>
         </div>
         <div class="modal-foot"><button class="btn" data-action="modal-close">취소</button><button class="btn btn-primary" data-action="trip-save">저장</button></div>
+      </div>`;
+    return;
+  }
+  if (m.type === 'trip-new') {
+    const f = m.form || {};
+    root.innerHTML = `
+      <div class="modal" role="dialog" aria-modal="true">
+        <div class="modal-head"><div class="modal-title">✈️ 새 여행 만들기</div><button class="icon-btn" data-action="modal-close">✕</button></div>
+        <div class="modal-body">
+          <div class="field"><label>여행 이름 *</label><input class="input" data-form-field="title" value="${esc(f.title || '')}" maxlength="80" placeholder="예: 제주 가족여행"></div>
+          <div class="field-row">
+            <div class="field"><label>시작일 (선택)</label><input class="input" type="date" data-form-field="startDate" value="${esc(f.startDate || '')}"></div>
+            <div class="field"><label>종료일 (선택)</label><input class="input" type="date" data-form-field="endDate" value="${esc(f.endDate || '')}"></div>
+          </div>
+          <div class="hint">날짜를 넣으면 그 일수만큼 빈 일차(Day)가 만들어집니다. 기본 멤버 4명은 만든 뒤 「👥 멤버 관리」에서 바꿀 수 있어요. 지금 여행은 이 기기에 자동 저장됩니다.</div>
+        </div>
+        <div class="modal-foot"><button class="btn" data-action="modal-close">취소</button><button class="btn btn-primary" data-action="trip-create">새 여행 만들기</button></div>
+      </div>`;
+    return;
+  }
+  if (m.type === 'trip-rename') {
+    const f = m.form || {};
+    root.innerHTML = `
+      <div class="modal" role="dialog" aria-modal="true">
+        <div class="modal-head"><div class="modal-title">✏️ 여행 이름 수정</div><button class="icon-btn" data-action="modal-close">✕</button></div>
+        <div class="modal-body">
+          <div class="field"><label>여행 이름 *</label><input class="input" data-form-field="title" value="${esc(f.title || '')}" maxlength="80"></div>
+        </div>
+        <div class="modal-foot"><button class="btn" data-action="modal-close">취소</button><button class="btn btn-primary" data-action="trip-rename-save">이름 저장</button></div>
       </div>`;
     return;
   }
@@ -1871,10 +2143,11 @@ function renderAddPlaceModal(m) {
       <div class="sr-name">${esc(r.name)}${isGoogle ? ' <span class="pill pill-blue">Google</span>' : ''}</div>
       ${(meta || r.primaryType) ? `<div class="sr-meta">${esc([meta, r.primaryType].filter(Boolean).join(' · '))}</div>` : ''}
       <div class="sr-addr">${esc(r.displayName)} · ${r.lat.toFixed(5)}, ${r.lng.toFixed(5)}</div>
-      ${isGoogle ? `<div class="sr-actions">
-        <button class="btn btn-sm" data-action="add-place-detail" data-index="${i}" ${busy ? 'disabled' : ''}>${busy ? '상세 불러오는 중…' : '상세 보기'}</button>
-        <button class="btn btn-sm btn-primary" data-action="add-place-add" data-index="${i}">일정에 추가</button>
-      </div>` : ''}
+      <div class="sr-actions">
+        ${isGoogle ? `<button class="btn btn-sm" data-action="add-place-detail" data-index="${i}" ${busy ? 'disabled' : ''}>${busy ? '상세 불러오는 중…' : '상세 보기'}</button>
+        <button class="btn btn-sm btn-primary" data-action="add-place-add" data-index="${i}">일정에 추가</button>` : ''}
+        <a class="btn btn-sm" href="${esc(MapApi.klookSearchUrl(r.name))}" target="_blank" rel="noopener">🔎 클룩에서 찾기</a>
+      </div>
     </div>`;
   }).join('');
   const searchLabel = googleSearch
@@ -1922,10 +2195,14 @@ function renderAddPlaceModal(m) {
           <div class="field"><label>체류(분)</label><input class="input" type="number" id="ap-dur" data-form-field="durationMin" min="0" max="1440" value="${esc(String(f.durationMin ?? 60))}"></div>
           <div class="field"><label>여유(분)</label><input class="input" type="number" id="ap-buf" data-form-field="bufferMin" min="0" max="1440" value="${esc(String(f.bufferMin ?? 10))}"></div>
         </div>
-        <div class="field-row">
-          <div class="field"><label>위도 (lat)</label><input class="input" type="number" step="any" id="ap-lat" data-form-field="lat" value="${f.lat != null ? esc(String(f.lat)) : ''}" placeholder="-8.5"></div>
-          <div class="field"><label>경도 (lng)</label><input class="input" type="number" step="any" id="ap-lng" data-form-field="lng" value="${f.lng != null ? esc(String(f.lng)) : ''}" placeholder="115.2"></div>
-        </div>
+        <details class="adv-coords">
+          <summary>고급 설정 (좌표 직접 입력)</summary>
+          <div class="hint mt-4" id="ap-coord-status">${f.lat != null && f.lng != null && String(f.lat) !== '' && String(f.lng) !== '' ? `좌표 설정됨 ✓ (${esc(String(f.lat))}, ${esc(String(f.lng))})` : '좌표 없음 — 검색 결과 선택·지도 핀 찍기·링크 붙여넣기로 자동 입력됩니다'}</div>
+          <div class="field-row mt-8">
+            <div class="field"><label>위도 (lat)</label><input class="input" type="number" step="any" id="ap-lat" data-form-field="lat" value="${f.lat != null ? esc(String(f.lat)) : ''}" placeholder="-8.5"></div>
+            <div class="field"><label>경도 (lng)</label><input class="input" type="number" step="any" id="ap-lng" data-form-field="lng" value="${f.lng != null ? esc(String(f.lng)) : ''}" placeholder="115.2"></div>
+          </div>
+        </details>
         <div class="field"><label>주소 (선택)</label><input class="input" id="ap-address" data-form-field="address" value="${esc(f.address || '')}" maxlength="500"></div>
         <div class="field-row">
           <div class="field"><label>예약 상태</label><select class="select" id="ap-bstatus" data-form-field="bookingStatus"><option value="">(선택 안 함)</option>${BOOKING_STATUS.map((b) => `<option value="${esc(b)}"${b === f.bookingStatus ? ' selected' : ''}>${esc(b)}</option>`).join('')}</select></div>
@@ -2180,6 +2457,136 @@ const actions = {
   'open-trip-edit': () => {
     const t = store.getTrip();
     ui.modal = { type: 'edit-trip', form: { title: t.title || '', startDate: t.startDate || '', endDate: t.endDate || '', endDateStatus: t.endDateStatus || '', returnDateStatus: t.returnDateStatus || '' } };
+  },
+
+  // ---------- 다중 여행 (여행 목록 시트) ----------
+  'open-trips': async () => {
+    ui.tripsCache = await store.listTrips();
+    ui.sheet = { type: 'trips' };
+    ui.modal = null;
+  },
+  'trip-new-open': () => {
+    ui.modal = { type: 'trip-new', form: { title: '', startDate: '', endDate: '' } };
+  },
+  'trip-create': async () => {
+    const m = ui.modal;
+    if (!m || m.type !== 'trip-new') return;
+    const f = m.form || {};
+    const title = String(f.title || '').trim();
+    if (!title) { toast('여행 이름을 입력하세요.', 'warn'); return; }
+    if (f.startDate && f.endDate && f.startDate > f.endDate) { toast('종료일은 시작일보다 빠를 수 없어요.', 'warn'); return; }
+    await store.createTrip({ title, startDate: f.startDate || '', endDate: f.endDate || '' });
+    ui.modal = null; ui.sheet = null; ui.tripsCache = null;
+    ui.dayId = null; ui.variantView = {}; ui.selectedStopId = null; ui.editMode = false; ui.mobileMapOpen = false;
+    toast(`새 여행을 만들었어요: ${title}`, 'ok');
+  },
+  'trip-switch': async (el) => {
+    const id = el.dataset.id;
+    await store.switchTrip(id);
+    ui.sheet = null; ui.tripsCache = null;
+    ui.dayId = null; ui.variantView = {}; ui.selectedStopId = null; ui.editMode = false; ui.mobileMapOpen = false; ui.previewPin = null;
+    toast(`여행을 바꿨어요: ${store.getTrip()?.title || ''}`, 'ok');
+  },
+  'trip-rename-open': (el) => {
+    const id = el.dataset.id;
+    const t = (ui.tripsCache || store.trips || []).find((x) => x.id === id) || (id === store.getActiveTripId() ? store.getTrip() : null);
+    ui.modal = { type: 'trip-rename', tripId: id, form: { title: t?.title || '' } };
+  },
+  'trip-rename-save': async () => {
+    const m = ui.modal;
+    if (!m || m.type !== 'trip-rename') return;
+    const title = String(m.form?.title || '').trim();
+    if (!title) { toast('여행 이름을 입력하세요.', 'warn'); return; }
+    await store.renameTrip(m.tripId, title);
+    ui.modal = null;
+    ui.tripsCache = await store.listTrips();
+    ui.sheet = { type: 'trips' };
+    toast('여행 이름을 바꿨어요.', 'ok');
+  },
+  'trip-duplicate': async (el) => {
+    await store.duplicateTrip(el.dataset.id);
+    ui.sheet = null; ui.tripsCache = null;
+    ui.dayId = null; ui.variantView = {}; ui.selectedStopId = null; ui.editMode = false;
+    toast(`복제한 여행을 열었어요: ${store.getTrip()?.title || ''}`, 'ok');
+  },
+  'trip-delete': (el) => {
+    const id = el.dataset.id;
+    const t = (ui.tripsCache || store.trips || []).find((x) => x.id === id);
+    openConfirm({
+      title: '여행 삭제', confirmLabel: '삭제', danger: true,
+      message: `'${t?.title || '여행'}'을(를) 삭제할까요?\n이 여행의 일정·가계부·사진 연결이 이 기기에서 지워지며, 되돌릴 수 없어요.`,
+      onConfirm: async () => {
+        const wasActive = id === store.getActiveTripId();
+        await store.deleteTrip(id);
+        ui.tripsCache = await store.listTrips();
+        if (wasActive) { ui.dayId = null; ui.variantView = {}; ui.selectedStopId = null; ui.editMode = false; ui.mobileMapOpen = false; }
+        ui.sheet = { type: 'trips' };
+        toast('여행을 삭제했어요.', 'ok');
+      },
+    });
+  },
+
+  // ---------- 멤버 관리 (추가 · 이름 수정 · 삭제) ----------
+  'open-members': () => {
+    ui.sheet = { type: 'members' };
+  },
+  'member-add': async () => {
+    const label = String(val('#member-new-label') || '').trim();
+    if (!label) { toast('새 멤버 이름을 입력하세요.', 'warn'); return; }
+    await store.addMember(label);
+    ui.sheet = { type: 'members' };
+    toast(`${label} 멤버를 추가했어요.`, 'ok');
+  },
+  'member-rename': async (el) => {
+    const pid = el.dataset.id;
+    const input = $(`[data-member-input="${pid}"]`);
+    const label = String(input ? input.value : '').trim();
+    if (!label) { toast('멤버 이름을 입력하세요.', 'warn'); return; }
+    await store.renameMember(pid, label);
+    ui.sheet = { type: 'members' };
+    toast('멤버 이름을 바꿨어요.', 'ok');
+  },
+  'member-delete': (el) => {
+    const pid = el.dataset.id;
+    const m = store.getMember(pid);
+    openConfirm({
+      title: '멤버 삭제', confirmLabel: '삭제', danger: true,
+      message: `'${m?.label || '멤버'}'을(를) 삭제할까요?\n이 멤버의 투표·배정은 지워지고, 지출 분담에서는 빠지며, 결제자였던 지출은 첫 번째 멤버로 바뀝니다.`,
+      onConfirm: async () => {
+        await store.deleteMember(pid);
+        if (ui.me === pid) ui.me = (store.getTrip()?.members || [])[0]?.personId || 'm1';
+        ui.sheet = { type: 'members' };
+        toast('멤버를 삭제했어요. 투표·배정·가계부에 바로 반영됐어요.', 'ok');
+      },
+    });
+  },
+
+  // ---------- 1탭 고정 토글 / 대안(플랜 B) 전환 ----------
+  'toggle-fixed': async (el) => {
+    const cur = store.getStop(el.dataset.id);
+    if (!cur || cur.type === 'note') return;
+    const next = !cur.fixed;
+    await store.patchStop(cur.id, { fixed: next }, { label: next ? '고정 설정' : '고정 해제', summary: `${next ? '고정' : '고정 해제'}: ${cur.title || ''}` });
+    toast(next ? '🔒 고정으로 표시했어요 — 순서 이동 시 제자리를 지켜요.' : '고정을 해제했어요.', 'ok');
+  },
+  'planb-switch': async (el) => {
+    const stop = store.getStop(el.dataset.id);
+    if (!stop || stop.type === 'note') return;
+    if (store.hasPlanB(stop)) {
+      const before = stop.title;
+      const saved = await store.swapPlanB(stop.id);
+      toast(`대안으로 변경했어요: ${before} → ${saved.title}. 앞뒤 이동시간을 다시 계산할게요. (↶ 되돌리기 가능)`, 'ok', 3600);
+      return;
+    }
+    openConfirm({
+      title: '대안(플랜 B) 설정', confirmLabel: '지금 설정하기',
+      message: '등록된 대안이 없습니다. 지금 설정할까요?',
+      onConfirm: () => {
+        ui.sheet = { stopId: stop.id, tab: 'planB' };
+        ui.editMode = true;
+        toast('대안(플랜 B)을 입력하고 저장한 뒤 「🔁 대안으로 변경」을 누르세요.');
+      },
+    });
   },
 
   'trip-save': async () => {
@@ -2474,7 +2881,7 @@ const actions = {
       if (latStr === '' || lngStr === '' || !isValidLat(lat) || !isValidLng(lng)) { toast('플랜 B 위도·경도는 함께 입력하고 범위를 확인하세요.', 'warn'); return; }
     }
     await store.patchStop(ui.sheet.stopId, { planB: { title: val('#pb-title').trim(), lat, lng, memo: val('#pb-memo').trim() } }, { label: '플랜 B 저장' });
-    toast('플랜 B를 저장했어요. (전환·재계산은 확장 단계)', 'ok');
+    toast('플랜 B를 저장했어요. 「🔁 대안으로 변경」으로 지금 일정과 바꿀 수 있어요.', 'ok');
   },
 
   'photo-delete': (el) => {
@@ -2501,8 +2908,69 @@ const actions = {
     });
   },
 
-  'move-up': async (el) => { await store.reorderStop(el.dataset.id, 'up'); },
-  'move-down': async (el) => { await store.reorderStop(el.dataset.id, 'down'); },
+  'move-up': async (el) => {
+    const res = await store.reorderStop(el.dataset.id, 'up');
+    if (res && res.ok === false && res.reason === 'fixed') toast('고정된 일정은 먼저 고정을 해제하세요.', 'warn');
+  },
+  'move-down': async (el) => {
+    const res = await store.reorderStop(el.dataset.id, 'down');
+    if (res && res.ok === false && res.reason === 'fixed') toast('고정된 일정은 먼저 고정을 해제하세요.', 'warn');
+  },
+
+  // ---------- 모바일 전체 화면 지도 ----------
+  'mobile-map-open': () => {
+    ui.mobileMapOpen = true;
+    ui.mobileMapStopId = null;
+    ui.mmDetail = null;
+    ui.selectedStopId = null;
+  },
+  'mobile-map-close': () => {
+    ui.mobileMapOpen = false;
+    ui.mmDetail = null;
+  },
+  'mm-focus': (el) => {
+    const id = el.dataset.id;
+    focusMapToStop(id);
+    const car = document.getElementById('mm-carousel');
+    if (car) car.querySelectorAll('.mm-card').forEach((c) => c.classList.toggle('is-active', c.dataset.id === id));
+  },
+  'mm-pick-result': (el) => {
+    const r = ui.search.results[Number(el.dataset.index)];
+    if (!r) return;
+    ui.previewPin = { lat: r.lat, lng: r.lng, title: r.name };
+    // 결과 목록은 그대로 두어 바로 「＋ 일정에 추가」를 누를 수 있게 한다
+    toast('임시 핀을 지도에 표시했어요. 지도에서 확인한 뒤 "＋ 일정에 추가"를 누르세요.');
+  },
+  'mm-detail-result': async (el) => {
+    const r = ui.search.results[Number(el.dataset.index)];
+    if (!r || !r.placeId) { toast('이 결과는 상세 정보를 불러올 수 없어요.', 'warn'); return; }
+    ui.mmDetail = { placeId: r.placeId, loading: true, error: '', data: null };
+    render();
+    const res = await GMapApi.fetchPlaceDetails(r.placeId);
+    if (!ui.mmDetail || ui.mmDetail.placeId !== r.placeId) return;
+    if (!res.ok) { ui.mmDetail = { placeId: r.placeId, loading: false, error: res.error || '상세 정보를 불러오지 못했어요.', data: null }; return; }
+    r.details = res.details;
+    ui.mmDetail = { placeId: r.placeId, loading: false, error: '', data: res.details, cached: !!res.cached };
+  },
+  'mm-add-result': async (el) => {
+    const r = ui.search.results[Number(el.dataset.index)];
+    if (!r) return;
+    const day = store.getDay(ui.dayId) || store.getDays()[0];
+    if (!day) { toast('일차가 없습니다.', 'warn'); return; }
+    const d = r.details || null;
+    const created = await store.createStop({
+      dayId: day.id, variantId: variantFor(day), title: r.name, cat: 'spot',
+      lat: r.lat, lng: r.lng, address: r.displayName || '',
+      googlePlaceId: r.placeId || '', googleMapsURI: (d && d.googleMapsURI) || r.googleMapsURI || '',
+      phone: (d && d.phone) || '', openingHours: (d && d.openingHoursText) || '', websiteUri: (d && d.websiteUri) || '',
+      googleRating: r.rating != null ? r.rating : null, googleRatingCount: r.userRatingCount != null ? r.userRatingCount : null,
+      googlePhotoName: (d && d.photoName) || '',
+    }, { label: '지도에서 장소 추가' });
+    ui.search = { ...ui.search, open: false };
+    ui.previewPin = null;
+    ui.mmDetail = null;
+    toast(`일정에 추가했어요: ${created.title}`, 'ok');
+  },
 
   // 지도
   'toggle-map': () => { ui.mapCollapsed = !ui.mapCollapsed; saveUI(); },
@@ -2518,8 +2986,9 @@ const actions = {
     if (ui.pinMode) toast('지도를 눌러 임시 핀을 찍으세요. (확인 후 "이 위치 추가")');
   },
   'map-search': async () => {
-    const q = String(val('#map-search-input') || ui.search.query || '').trim();
+    const q = String(val('.mm-search-input') || val('#map-search-input') || ui.search.query || '').trim();
     if (q.length < 2) { toast('검색어를 2자 이상 입력하세요.', 'warn'); return; }
+    ui.mmDetail = null;
     ui.search = {
       ...ui.search, query: q, loading: true, open: true, error: '', results: [], note: '',
       provider: hasGoogleMapActive() ? 'google' : 'openstreetmap',
@@ -2547,24 +3016,59 @@ const actions = {
   },
   'preview-cancel': () => { ui.previewPin = null; ui.pinMode = false; },
 
-  'leg-osrm': async (el) => {
+  'leg-route': async (el) => {
     const fromId = el.dataset.from;
     const toId = el.dataset.to;
     const fromStop = store.getStop(fromId);
     const toStop = store.getStop(toId);
     if (!fromStop || !toStop) return;
+    if (![fromStop.lat, fromStop.lng, toStop.lat, toStop.lng].every((v) => Number.isFinite(v))) {
+      toast('두 장소 모두 좌표가 있어야 경로를 조회할 수 있어요.', 'warn'); return;
+    }
     const existing = store.getLeg(fromId, toId);
     const mode = existing?.mode || 'car';
-    if (mode !== 'car') { toast('OSRM은 차량(driving) 전용이라 다른 이동수단에는 쓸 수 없어요. 이동시간을 직접 입력해 주세요.', 'warn'); return; }
-    if (fromStop.lat == null || fromStop.lng == null || toStop.lat == null || toStop.lng == null) { toast('두 장소 모두 좌표가 있어야 차량 경로를 조회할 수 있어요.', 'warn'); return; }
-    toast('OSRM 차량 경로 조회 중… (초당 1회 제한)');
-    const res = await MapApi.queryOSRM({ lat: fromStop.lat, lng: fromStop.lng }, { lat: toStop.lat, lng: toStop.lng });
-    if (!res.ok) { toast(res.error, 'danger', 4200); return; }
-    await store.updateLeg(fromStop.dayId, fromStop.variantId, fromId, toId, {
-      mode: 'car', durationMin: res.durationMin, roadDistanceM: res.distanceM, source: 'osrm-driving',
-      status: 'estimated-driving', geometry: res.geometry || [], computedAt: isoNow(),
-    }, { label: 'OSRM 차량 경로 조회' });
-    toast(`차량 예상 ${formatDuration(res.durationMin)} · ${formatDistance(res.distanceM)} (OSRM driving${res.cached ? ' · 캐시' : ''})`, 'ok');
+    const modeInfo = LEG_MODES[mode] || LEG_MODES.car;
+    const travelMode = travelModeForLegMode(mode);
+    const fromPt = { lat: fromStop.lat, lng: fromStop.lng };
+    const toPt = { lat: toStop.lat, lng: toStop.lng };
+    // 1) Google Maps 길찾기(DirectionsService) — 키가 있고 API가 지원될 때
+    if (hasGoogleMapActive()) {
+      toast(`${modeInfo.label} 경로 조회 중… (Google 길찾기)`);
+      const g = await GMapApi.queryGoogleDirections(fromPt, toPt, travelMode.toUpperCase());
+      if (g.ok) {
+        await store.updateLeg(fromStop.dayId, fromStop.variantId, fromId, toId, {
+          mode, durationMin: g.durationMin, roadDistanceM: g.distanceM, source: 'google-directions', travelMode,
+          status: `estimated-${travelMode}`, geometry: g.geometry || [], computedAt: isoNow(),
+        }, { label: `${modeInfo.label} 경로 조회` });
+        toast(`${modeInfo.label} ${formatDuration(g.durationMin)}${g.distanceM != null ? ` · ${formatDistance(g.distanceM)}` : ''} (Google 길찾기)`, 'ok');
+        return;
+      }
+      // 실패 시 아래 대체 경로/직선 추정 + 외부 Google Maps 길찾기 링크로 폴백
+    }
+    // 2) 폴백 — 차량은 대체 차량 경로(OSRM), 도보는 직선 추정, 대중교통은 외부 길찾기 안내
+    if (mode === 'car') {
+      toast('차량 경로 조회 중… (초당 1회 제한)');
+      const res = await MapApi.queryOSRM(fromPt, toPt);
+      if (!res.ok) { toast(res.error, 'danger', 4200); return; }
+      await store.updateLeg(fromStop.dayId, fromStop.variantId, fromId, toId, {
+        mode: 'car', durationMin: res.durationMin, roadDistanceM: res.distanceM, source: 'osrm-driving', travelMode: 'driving',
+        status: 'estimated-driving', geometry: res.geometry || [], computedAt: isoNow(),
+      }, { label: '차량 경로 조회' });
+      toast(`차량 예상 ${formatDuration(res.durationMin)} · ${formatDistance(res.distanceM)}${res.cached ? ' · 캐시' : ''}`, 'ok');
+      return;
+    }
+    if (mode === 'walk') {
+      const m = haversineMeters(fromStop.lat, fromStop.lng, toStop.lat, toStop.lng);
+      if (m == null) { toast('직선거리를 계산할 수 없어요.', 'warn'); return; }
+      const mins = Math.max(1, Math.round(m / 75)); // 도보 약 4.5km/h 기준
+      await store.updateLeg(fromStop.dayId, fromStop.variantId, fromId, toId, {
+        mode: 'walk', durationMin: mins, roadDistanceM: null, source: 'straight-walk', travelMode: 'walking',
+        status: 'estimated-walk', geometry: null, computedAt: isoNow(),
+      }, { label: '도보 직선 추정' });
+      toast(`도보 직선 ${formatDistance(m)} 기준 약 ${formatDuration(mins)} — 실제 도보 경로는 🧭 길찾기(Google Maps)에서 확인하세요.`, 'ok', 4200);
+      return;
+    }
+    toast(`${modeInfo.label} 경로는 🧭 길찾기 버튼(Google Maps)으로 확인하세요.`, 'warn', 4200);
   },
 
   'leg-clear': async (el) => {
@@ -2838,9 +3342,9 @@ const changeHandlers = {
     const leg = store.getLeg(from.id, to.id);
     const newMode = el.value;
     const patch = { mode: newMode };
-    if (leg && leg.source === 'osrm-driving' && newMode !== 'car') {
-      patch.durationMin = null; patch.roadDistanceM = null; patch.source = null; patch.status = '미확인'; patch.geometry = null; patch.computedAt = null;
-      toast('이동수단을 바꿔 차량(OSRM) 값을 지웠어요 — 차량 예상값은 다른 이동수단에 재사용하지 않습니다. 직접 입력해 주세요.', 'warn', 3800);
+    if (leg && isComputedLegSource(leg.source) && !legDurationUsable({ ...leg, mode: newMode }, newMode)) {
+      patch.durationMin = null; patch.roadDistanceM = null; patch.source = null; patch.status = '미확인'; patch.geometry = null; patch.computedAt = null; patch.travelMode = null;
+      toast('이동수단을 바꿔 이전 경로 조회 값을 지웠어요 — 이동수단이 다르면 경로를 다시 조회하거나 직접 입력해 주세요.', 'warn', 3800);
     }
     await store.updateLeg(from.dayId, from.variantId, from.id, to.id, patch, { label: '이동수단 변경' });
   },
@@ -2977,6 +3481,13 @@ function onClick(e) {
     return;
   }
   const el = e.target.closest('[data-action]');
+  // 카드·목록 안의 버튼·선택·입력·링크 클릭은 카드 클릭(상세 열기)으로 번지지 않는다.
+  // (예: 편집 모드 카드 안의 '날짜 이동' select 클릭 → 상세 시트가 열리던 버그 수정)
+  const control = e.target.closest('button, select, input, textarea, a[href], label');
+  if (control && control !== el) {
+    e.stopPropagation();
+    return;
+  }
   if (!el) return;
   const name = el.dataset.action;
   const handler = actions[name];
@@ -3001,7 +3512,7 @@ function onChange(e) {
 function onInput(e) {
   if (locked) return;
   const el = e.target.closest('[data-form-field]');
-  if (el && ui.modal && ui.modal.form && (ui.modal.type === 'add-place' || ui.modal.type === 'edit-trip')) {
+  if (el && ui.modal && ui.modal.form && ['add-place', 'edit-trip', 'trip-new', 'trip-rename'].includes(ui.modal.type)) {
     const field = el.dataset.formField;
     ui.modal.form[field] = el.type === 'checkbox' ? el.checked : el.value;
   }
@@ -3065,8 +3576,9 @@ function onDrop(e) {
   onDragEnd();
   if (fromId && toId && fromId !== toId) {
     act(async () => {
-      const ok = await store.moveStopRelative(fromId, toId);
-      if (ok) toast('순서를 옮겼어요.', 'ok');
+      const res = await store.moveStopRelative(fromId, toId);
+      if (res && res.ok) toast('순서를 옮겼어요.', 'ok');
+      else if (res && res.reason === 'fixed') toast('고정된 일정은 먼저 고정을 해제하세요.', 'warn');
     });
   }
 }
@@ -3131,6 +3643,8 @@ function lockDevice() {
   ui.pinMode = false;
   ui.previewPin = null;
   ui.suppressRender = false;
+  ui.mobileMapOpen = false;
+  ui.mmDetail = null;
   clearAppDom();
   setAppVisible(false);
   if (gate) gate.show();
@@ -3186,6 +3700,7 @@ async function boot() {
   window.addEventListener('offline', () => render());
   window.addEventListener('resize', () => {
     if (window.innerWidth >= 860 && ui.mapCollapsed) { ui.mapCollapsed = false; render(); }
+    if (window.innerWidth >= 860 && ui.mobileMapOpen) { ui.mobileMapOpen = false; render(); }
   });
 
   setAppVisible(true);

@@ -240,14 +240,10 @@ export function computeItinerary(stops, legLookup = () => null) {
     number += 1;
     const leg = prev ? legLookup(prev.stop.id, stop.id) : null;
 
-    // 이동 시간: 차량(OSRM)·수동 입력만 신뢰. 다른 이동수단에 차량 값을 재사용하지 않는다.
+    // 이동 시간: 경로 조회 결과·수동 입력만 신뢰. 다른 이동수단에 차량 값을 재사용하지 않는다.
     let travelMin = null;
     if (prev) {
-      if (leg && typeof leg.durationMin === 'number' && Number.isFinite(leg.durationMin)) {
-        const mode = leg.mode || 'car';
-        const src = leg.source || 'manual';
-        if (!(src === 'osrm-driving' && mode !== 'car')) travelMin = leg.durationMin;
-      }
+      if (legDurationUsable(leg, leg?.mode || 'car')) travelMin = leg.durationMin;
     } else {
       travelMin = 0; // 첫 장소는 앞 구간 없음
     }
@@ -353,6 +349,37 @@ export function departByForRow(row) {
   // 여유(buffer)는 앞 장소의 bufferMin (도착 예상 계산과 같은 기준)
   const bufferMin = row.bufferBefore != null ? row.bufferBefore : (Number(row.stop.bufferMin) || 0);
   return computeDepartBy(row.plannedStartMin, row.travelMin, bufferMin);
+}
+
+// ---------- 이동수단 · 경로 조회 결과 사용 가능 판정 ----------
+
+/** 이동수단 → 길찾기 조회 모드 (driving / walking / transit) */
+export function travelModeForLegMode(mode) {
+  const m = mode || 'car';
+  if (m === 'walk') return 'walking';
+  if (m === 'transit') return 'transit';
+  return 'driving';
+}
+
+/** 자동 계산으로 채워진 구간 값인가 (수동 입력·미확인과 구분) */
+export function isComputedLegSource(source) {
+  return source === 'osrm-driving' || source === 'google-directions' || source === 'straight-walk';
+}
+
+/**
+ * leg.durationMin 을 현재 이동수단에 그대로 써도 되는가.
+ *  · osrm-driving 은 차량(car) 전용
+ *  · straight-walk 은 도보(walk) 전용
+ *  · google-directions 는 조회 당시 travelMode 와 현재 이동수단의 조회 모드가 같을 때만
+ */
+export function legDurationUsable(leg, mode) {
+  if (!leg || typeof leg.durationMin !== 'number' || !Number.isFinite(leg.durationMin)) return false;
+  const m = mode || leg.mode || 'car';
+  const src = leg.source || 'manual';
+  if (src === 'osrm-driving' && m !== 'car') return false;
+  if (src === 'straight-walk' && m !== 'walk') return false;
+  if (src === 'google-directions' && leg.travelMode && leg.travelMode !== travelModeForLegMode(m)) return false;
+  return true;
 }
 
 /** 0m 중복 후보(재방문일 수 있음 — 자동 삭제 금지) 판정 */

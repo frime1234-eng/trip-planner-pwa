@@ -62,6 +62,7 @@ function day(id, dayNum, date, label, variantId = `var_${dayNum}a`, extraVariant
 
 // 검증 좌표 (DEV_PLAN v1.1 §11 — Google Maps 조회 기준)
 export const VERIFIED_COORDS = Object.freeze({
+  AIRPORT_DPS: { lat: -8.748061, lng: 115.1675 }, // 응우라라이 국제공항 (위키백과 좌표 08°44′53″S 115°10′03″E)
   KAJANE_MUA: { lat: -8.512519, lng: 115.260856 },
   BLUE_LAGOON: { lat: -8.529851, lng: 115.513103 },
   GOA_LAWAH: { lat: -8.552141, lng: 115.467763 },
@@ -98,6 +99,7 @@ export function buildBaliSeed() {
       dayId: 'day_1', variantId: 'var_1a', order: 1,
       title: '응우라라이 공항 도착', cat: 'move', fixed: false, startTime: '',
       durationMin: 60, bufferMin: 30,
+      lat: C.AIRPORT_DPS.lat, lng: C.AIRPORT_DPS.lng,
       address: 'Ngurah Rai International Airport, Badung, Bali',
       bookingStatus: '바우처 대조 필요(미확인)',
       memo: '항공편 도착 시각과 입국 소요 시간은 예약 바우처 대조 필요(미확인). 도착 시각을 입력하면 뒤 일정 계산이 정확해집니다.',
@@ -121,7 +123,7 @@ export function buildBaliSeed() {
       durationMin: 10, bufferMin: 10,
       lat: C.KAJANE_MUA.lat, lng: C.KAJANE_MUA.lng,
       address: 'Ubud, Gianyar, Bali (상세 주소는 바우처 대조 필요)',
-      memo: '출발 시각은 임시 가정 — 아래 이동시간(차량 OSRM 조회 또는 직접 입력)을 넣으면 충돌 경고가 계산됩니다.',
+      memo: '출발 시각은 임시 가정 — 아래 이동시간(차량 경로 조회 또는 직접 입력)을 넣으면 충돌 경고가 계산됩니다.',
     }),
     stop('stop_2_2', {
       dayId: 'day_2', variantId: 'var_2a', order: 2,

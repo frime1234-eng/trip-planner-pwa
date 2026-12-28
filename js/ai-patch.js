@@ -8,7 +8,7 @@
 //  5. 승인 전 diff(추가/수정/삭제)를 보여 주고, 사용자가 확인해야만 반영한다.
 
 import { SCHEMA_VERSION, CAT_ORDER, LEG_MODES, BOOKING_STATUS } from './schema.js';
-import { isValidTime, isValidLat, isValidLng, isValidDateStr } from './time.js';
+import { isValidTime, isValidLat, isValidLng, isValidDateStr, isComputedLegSource, legDurationUsable } from './time.js';
 import { applyPatchOps, defaultStopFields, defaultLegFields } from './store.js';
 
 export const ALLOWED_TOP_KEYS = ['schemaVersion', 'tripId', 'baseRevision', 'generatedBy', 'note', 'createdAt', 'patch'];
@@ -521,9 +521,9 @@ export function validatePatch(input, state) {
               validated.source = validated.durationMin == null ? null : 'manual';
               validated.geometry = null;
             }
-            if ('mode' in validated && validated.mode !== 'car' && cur.source === 'osrm-driving') {
-              validated.durationMin = null; validated.status = '미확인'; validated.source = null; validated.geometry = null;
-              warnings.push(`${label}: 이동수단을 '${validated.mode}'(으)로 바꿔 차량(OSRM) 값을 지웠습니다. 직접 입력이 필요합니다.`);
+            if ('mode' in validated && isComputedLegSource(cur.source) && !legDurationUsable({ ...cur, mode: validated.mode }, validated.mode)) {
+              validated.durationMin = null; validated.status = '미확인'; validated.source = null; validated.geometry = null; validated.travelMode = null;
+              warnings.push(`${label}: 이동수단을 '${validated.mode}'(으)로 바꿔 이전 경로 조회 값을 지웠습니다. 직접 입력이나 경로 조회가 필요합니다.`);
             }
             const changedFields = Object.keys(validated).filter((k) => JSON.stringify(validated[k]) !== JSON.stringify(cur[k]));
             if (!changedFields.length) { warnings.push(`${label}: 구간 '${cur.id}' 변경 내용이 현재와 같아 건너뜁니다.`); continue; }

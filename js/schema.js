@@ -1,10 +1,12 @@
 // js/schema.js — 앱 전역 상수 · 스키마 버전 · 카테고리/모드 정의
 // (공유 여행 플래너 PWA · Phase 1 MVP · schemaVersion trip-planner-v1.1)
 
-export const APP_VERSION = '1.1.0-phase1';
+export const APP_VERSION = '1.4.0';
 export const SCHEMA_VERSION = 'trip-planner-v1.1';
 export const DB_NAME = 'trip_planner_v1';
-export const DB_VERSION = 1;
+// v2: 다중 여행 스냅샷 저장소('trips') 추가 (기존 단일 여행 데이터는 자동 마이그레이션)
+export const DB_VERSION = 2;
+export const TRIP_STORE = 'trips';
 
 // 항목별 엔티티 저장소 (IndexedDB object store 이름 = 이 키)
 // meta는 keyPath 'key', 나머지는 keyPath 'id'
@@ -24,13 +26,17 @@ export const CATS = Object.freeze({
 });
 export const CAT_ORDER = ['stay', 'spot', 'activity', 'food', 'move', 'etc'];
 
-// 이동수단 — 자동 값은 차량(OSRM)만. 나머지는 직접 입력 또는 미확인.
+// 이동수단 — 차량·도보·대중교통별로 경로 조회(Google 길찾기 → 폴백) 또는 직접 입력.
 export const LEG_MODES = Object.freeze({
   car:     { label: '차량', icon: '🚗' },
   taxi:    { label: '택시·Grab', icon: '🚕' },
   walk:    { label: '도보', icon: '🚶' },
   shuttle: { label: '셔틀', icon: '🚐' },
   transit: { label: '대중교통', icon: '🚌' },
+});
+// 이동수단 → 길찾기 조회 모드 (driving / walking / transit)
+export const LEG_TRAVEL_MODES = Object.freeze({
+  car: 'driving', taxi: 'driving', shuttle: 'driving', walk: 'walking', transit: 'transit',
 });
 
 export const BOOKING_STATUS = [
