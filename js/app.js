@@ -1949,11 +1949,7 @@ function renderStopInfoView(stop, day) {
       <dt>플랜 B</dt><dd>${hasPb ? `${esc(pb.title || '(이름 없음)')}${pb.lat != null ? ` · ${pb.lat}, ${pb.lng}` : ''}${pb.memo ? `<div class="hint">${esc(pb.memo)}</div>` : ''}` : '—'}</dd>
     </dl>
     ${stop.duplicateFlag ? `<div class="notice notice-warn mt-12">${esc(stop.duplicateFlag)} — 같은 위치(0m) 중복 등록은 자동 삭제하지 않습니다. 재방문이면 유지, 중복이면 삭제를 선택하세요.</div>` : ''}
-    <div class="flex gap-8 flex-wrap mt-12">
-      <button class="btn btn-sm ${stop.fixed ? 'btn-primary' : ''}" data-action="toggle-fixed" data-id="${stop.id}" title="고정 일정은 순서 이동 시 제자리를 지켜요">${stop.fixed ? '🔒 고정 (해제하려면 누르기)' : '🔓 고정으로 설정'}</button>
-      <button class="btn btn-sm" data-action="planb-switch" data-id="${stop.id}" title="현재 일정 ↔ 플랜 B 교체">🔁 대안으로 변경</button>
-    </div>
-    ${!ui.editMode ? '<div class="hint mt-12">정보 수정·삭제·날짜 이동·순서 변경은 <strong>편집 모드</strong>에서 할 수 있어요.</div>' : ''}`;
+    ${!ui.editMode ? '<div class="hint mt-12">정보 수정·삭제·날짜 이동·순서 변경은 <strong>편집 모드</strong>에서 할 수 있어요. 🔒 고정과 🔁 대안으로 변경은 아래 버튼으로 바로 누를 수 있어요.</div>' : ''}`;
 }
 
 function renderStopInfoEdit(stop) {
