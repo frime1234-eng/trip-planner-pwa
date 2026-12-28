@@ -1321,6 +1321,70 @@ export class TripStore {
     });
   }
 
+  /**
+   * 하루 일괄 조회 결과를 한 번에 저장한다 (한 Undo 단계로 묶음).
+   * updates: [{ fromId, toId, mode, durationMin, roadDistanceM, source, travelMode, status, geometry, computedAt }]
+   */
+  async applyLegUpdates(updates, { label = '이 날 구간 전체 조회' } = {}) {
+    return this._withGroup(label, async () => {
+      const saved = [];
+      for (const u of updates || []) {
+        const fromStop = this.getStop(u.fromId);
+        const toStop = this.getStop(u.toId);
+        if (!fromStop || !toStop) continue;
+        let leg = this.getLeg(u.fromId, u.toId);
+        if (!leg) {
+          leg = { ...defaultLegFields(), id: genId('leg'), dayId: fromStop.dayId, variantId: fromStop.variantId, fromStopId: u.fromId, toStopId: u.toId, mode: u.mode || 'car' };
+        }
+        const merged = {
+          ...leg,
+          mode: u.mode || leg.mode || 'car',
+          durationMin: u.durationMin,
+          roadDistanceM: u.roadDistanceM != null ? u.roadDistanceM : null,
+          source: u.source || null,
+          travelMode: u.travelMode || leg.travelMode || null,
+          status: u.status || '확인',
+          geometry: u.geometry || null,
+          computedAt: u.computedAt || isoNow(),
+        };
+        const rec = await this._write('legs', leg.id, merged, {
+          label,
+          summary: `${label}: ${fromStop.title || fromStop.id} → ${toStop.title || toStop.id}`,
+          entityType: 'leg',
+        });
+        saved.push(rec);
+      }
+      return saved;
+    });
+  }
+
+  /**
+   * 시작 시각 일괄 배치 적용 (한 Undo 단계).
+   * 🔒 고정(fixed) 항목과 이미 시작 시각이 입력된 항목은 이중으로 보호해 절대 덮어쓰지 않는다.
+   * changes: [{ id, to, dayOffset?, endTime? }]
+   */
+  async applyStartTimePlan(changes, { label = '시작 시각 일괄 배치' } = {}) {
+    return this._withGroup(label, async () => {
+      const applied = [];
+      for (const ch of changes || []) {
+        const cur = this.getStop(ch.id);
+        if (!cur || cur.type === 'note') continue;
+        if (cur.fixed) continue;
+        if (isValidTime(cur.startTime)) continue;
+        if (!isValidTime(ch.to)) continue;
+        const next = { ...cur, startTime: ch.to };
+        if (ch.endTime && isValidTime(ch.endTime) && isValidTime(cur.endTime)) next.endTime = ch.endTime;
+        const rec = await this._write('stops', ch.id, next, {
+          label,
+          summary: `${label}: ${cur.title || cur.id} → ${ch.to}${ch.dayOffset ? ` (+${ch.dayOffset}일)` : ''}`,
+          entityType: 'stop',
+        });
+        applied.push(rec);
+      }
+      return applied;
+    });
+  }
+
   // ----- Wishlist / Votes -----
 
   async addWish(input) {

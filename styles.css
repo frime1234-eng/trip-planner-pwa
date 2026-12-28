@@ -893,3 +893,18 @@ details.adv-coords[open] > summary { margin-bottom: 4px; }
 .mm-card-main { display: flex; flex-direction: column; min-width: 0; }
 .mm-card-title { font-weight: 750; font-size: 13px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 .mm-card-time { font-size: 11.5px; color: var(--muted); font-weight: 600; }
+
+/* ---------- v1.6.0: 날씨 · 하루 구간 일괄 조회 · 환율 자동 조회 · 동행자용 HTML ---------- */
+.weather-card { padding: 11px 13px; margin-bottom: 12px; }
+.weather-card .wc-head { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-bottom: 4px; }
+.weather-card .wc-kicker { font-size: 12px; font-weight: 800; color: var(--accent); letter-spacing: .01em; }
+.weather-card .wc-main { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 14.5px; }
+.weather-card .wc-icon { font-size: 22px; line-height: 1; }
+.weather-card .wc-line { font-size: 13px; color: var(--text-2); font-variant-numeric: tabular-nums; }
+.day-weather { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 5px 0 3px; font-size: 12.5px; color: var(--text-2); }
+.day-weather .dw-main { font-weight: 650; font-variant-numeric: tabular-nums; }
+.day-weather .dw-src { font-size: 11px; }
+.day-head-actions { flex-wrap: wrap; justify-content: flex-end; }
+.rate-box .rb-src { margin-top: 4px; font-size: 10.5px; line-height: 1.25; }
+.rate-box .rb-src.is-auto { color: var(--ok); }
+.rate-box .rb-src.is-sample { color: var(--warn); }

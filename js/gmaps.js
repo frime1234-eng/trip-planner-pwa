@@ -1210,8 +1210,94 @@ export async function queryGoogleDirections(from, to, travelMode = 'DRIVING', { 
   }
 }
 
+/**
+ * v1.6.0: 웨이포인트 일괄 길찾기 — 한 번의 DirectionsService 호출로 하루치 구간 legs[] 를 받는다.
+ * points = [출발, 경유1, …, 도착] (최대 25지점 = 24구간). transit 은 웨이포인트 제약이 있어 호출부에서 구간별로 나눈다.
+ * @returns {Promise<{ok:boolean, legs?:Array<{distanceM:number|null,durationMin:number|null,geometry:Array<[number,number]>}>, travelMode?:string, provider?:string, error?:string, code?:string}>}
+ */
+export async function queryGoogleDirectionsMulti(points, travelMode = 'DRIVING', { timeoutMs = 12000 } = {}) {
+  const tm = ['DRIVING', 'WALKING', 'TRANSIT', 'BICYCLING'].includes(String(travelMode).toUpperCase()) ? String(travelMode).toUpperCase() : 'DRIVING';
+  if (!Array.isArray(points) || points.length < 2) return { ok: false, code: 'no-points', error: '경로를 조회할 지점이 부족해요.' };
+  if (points.some((p) => !p || !Number.isFinite(p.lat) || !Number.isFinite(p.lng))) return { ok: false, code: 'no-coords', error: '모든 지점에 좌표가 있어야 경로를 조회할 수 있어요.' };
+  if (points.length > 25) return { ok: false, code: 'too-many-points', error: '한 번에 최대 25개 지점까지 조회할 수 있어요.' };
+  if (!isGoogleMapsReady()) return { ok: false, code: 'not-ready', error: 'Google Maps가 준비되지 않았어요.' };
+  const g = window.google;
+  let routesLib = null;
+  if (g && g.maps && typeof g.maps.importLibrary === 'function') {
+    try { routesLib = await g.maps.importLibrary('routes'); } catch (e) { routesLib = null; }
+  }
+  const DS = (routesLib && routesLib.DirectionsService) || (g && g.maps && g.maps.DirectionsService);
+  if (typeof DS !== 'function') return { ok: false, code: 'unsupported', error: '이 환경에서는 Google Maps 길찾기를 사용할 수 없어요.' };
+  const toLatLng = (p) => ({ lat: p.lat, lng: p.lng });
+  const origin = toLatLng(points[0]);
+  const destination = toLatLng(points[points.length - 1]);
+  const waypoints = points.slice(1, -1).map((p) => ({ location: toLatLng(p), stopover: false }));
+  try {
+    const service = new DS();
+    const result = await new Promise((resolve) => {
+      let settled = false;
+      const finish = (r, st) => { if (settled) return; settled = true; clearTimeout(timer); resolve({ r, st }); };
+      const timer = setTimeout(() => finish(null, 'TIMEOUT'), Math.max(1000, timeoutMs));
+      try {
+        const req = { origin, destination, travelMode: tm, optimizeWaypoints: false };
+        if (waypoints.length) req.waypoints = waypoints;
+        if (tm === 'TRANSIT') req.transitOptions = { departureTime: new Date() };
+        service.route(req, (res, status) => finish(res, status));
+      } catch (e) {
+        finish(null, 'ERROR');
+      }
+    });
+    if (result.st !== 'OK' || !result.r || !result.r.routes || !result.r.routes[0]) {
+      return { ok: false, code: `directions-${result.st || 'error'}`, error: `길찾기 결과를 받지 못했어요 (${result.st || 'ERROR'}).` };
+    }
+    const route = result.r.routes[0];
+    const rawLegs = Array.isArray(route.legs) ? route.legs : [];
+    if (rawLegs.length !== points.length - 1) {
+      return { ok: false, code: 'leg-count-mismatch', error: `경로 구간 수가 맞지 않아요 (${rawLegs.length}/${points.length - 1}).` };
+    }
+    const toPair = (p) => {
+      if (!p) return null;
+      const lat = typeof p.lat === 'function' ? p.lat() : Number(p.lat);
+      const lng = typeof p.lng === 'function' ? p.lng() : Number(p.lng);
+      return Number.isFinite(lat) && Number.isFinite(lng) ? [lat, lng] : null;
+    };
+    const legs = rawLegs.map((leg, i) => {
+      const dist = leg && leg.distance && Number.isFinite(Number(leg.distance.value)) ? Math.round(Number(leg.distance.value)) : null;
+      const dur = leg && leg.duration && Number.isFinite(Number(leg.duration.value)) ? Math.max(1, Math.round(Number(leg.duration.value) / 60)) : null;
+      const pts = [];
+      const pushPt = (p) => {
+        const pair = toPair(p);
+        if (!pair) return;
+        const last = pts[pts.length - 1];
+        if (!last || last[0] !== pair[0] || last[1] !== pair[1]) pts.push(pair);
+      };
+      const steps = leg && Array.isArray(leg.steps) ? leg.steps : [];
+      for (const step of steps) {
+        const path = step && Array.isArray(step.path) ? step.path : [];
+        for (const p of path) pushPt(p);
+      }
+      if (pts.length < 2) {
+        pushPt(leg && leg.start_location ? leg.start_location : points[i]);
+        pushPt(leg && leg.end_location ? leg.end_location : points[i + 1]);
+      }
+      return { distanceM: dist, durationMin: dur, geometry: pts };
+    });
+    if (legs.some((lg) => lg.durationMin == null)) return { ok: false, code: 'no-duration', error: '일부 구간의 소요시간이 없어요.' };
+    return { ok: true, legs, travelMode: tm, provider: 'google' };
+  } catch (e) {
+    return { ok: false, code: 'directions-error', error: `길찾기 조회 실패: ${e && e.message ? e.message : e}` };
+  }
+}
+
 /** 테스트용: 가짜 google 객체를 주입해 지도 마운트/렌더를 검증할 때 사용 */
 export function __setGoogleForTest(googleObj) {
   if (typeof window === 'undefined') return;
   window.google = googleObj;
+}
+
+/** 테스트용: DirectionsService 일괄 조회를 바로 검증할 수 있게 로더를 ready 상태로 둔다 */
+export function __setGoogleDirectionsForTest(googleObj) {
+  if (typeof window === 'undefined') return;
+  window.google = googleObj;
+  loaderState = { key: loaderState.key || 'test-key', status: 'ready', error: '', code: '' };
 }

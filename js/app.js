@@ -22,8 +22,14 @@ import {
 import * as GMapApi from './gmaps.js';
 import { validatePatch, parsePatchText, applyValidatedPatch, buildAISnapshot } from './ai-patch.js';
 import {
-  buildPrintHTML, buildICS, buildExpenseCSV, downloadFile, copyText, exportFilename, escHtml,
+  buildPrintHTML, buildCompanionHtml, buildICS, buildExpenseCSV, downloadFile, copyText, exportFilename, escHtml, shareHtmlFile,
 } from './export.js';
+import * as WeatherApi from './weather.js';
+import * as DayPlanApi from './dayroutes.js';
+import {
+  fetchLatestRates, mergeFetchedRates, summarizeRateStatus, isAutoRateSource, isSampleRateSource,
+  RATE_SOURCE_BASE, RATE_SOURCE_MANUAL, RATE_SOURCE_SAMPLE,
+} from './rates.js';
 import { isUnlocked, markUnlocked, clearUnlocked } from './auth.js';
 import { createGate } from './gate.js';
 
@@ -84,6 +90,7 @@ let mapCanvasEl = null;
 let lastMapFitKey = '';
 let dragStopId = null;
 let photoBusy = false;
+const weatherPending = new Set(); // 좌표별 날씨 요청 1회만 — 렌더마다 fetch 가 쌓이지 않게
 
 // ---------- 유틸 ----------
 
@@ -464,6 +471,65 @@ function renderView() {
   root.innerHTML = html;
 }
 
+// ---------- v1.6.0: 날씨 표시 도우미 (Open-Meteo · 좌표별 3시간 캐시) ----------
+
+function firstValidCoordStop(stops) {
+  return (stops || []).find((s) => s && s.type !== 'note' && isValidLat(s.lat) && isValidLng(s.lng)) || null;
+}
+
+function weatherFetchOnce(coord) {
+  if (!isOnline()) return;
+  if (typeof fetch !== 'function') return;
+  const key = WeatherApi.coordCacheKey(coord.lat, coord.lng);
+  if (weatherPending.has(key)) return;
+  weatherPending.add(key);
+  WeatherApi.ensureWeather({ lat: coord.lat, lng: coord.lng, fetchImpl: fetch })
+    .then((r) => { if (r && r.fetched && !locked) scheduleRender(); })
+    .catch(() => {})
+    .finally(() => weatherPending.delete(key));
+}
+
+/** 그날 첫 유효 좌표 장소 기준 날씨 정보(동기) + 필요하면 백그라운드 조회 */
+function dayWeatherInfo(day, stops) {
+  const coord = firstValidCoordStop(stops);
+  if (!coord) return { state: 'no-coord', line: '이 날은 좌표가 있는 장소가 없어 날씨를 표시할 수 없어요.' };
+  weatherFetchOnce(coord);
+  const res = WeatherApi.lookupForecastSync({ lat: coord.lat, lng: coord.lng, date: day.date });
+  if (res.status === 'ok') {
+    const d = WeatherApi.describeForecast(res.forecast);
+    return { state: 'ok', icon: d.icon, label: d.label, line: d.line, rain: d.rain, coordTitle: coord.title, fetchedAt: res.fetchedAt };
+  }
+  if (res.status === 'out-of-range') {
+    return {
+      state: 'out-of-range',
+      line: res.reason === 'past' ? '지난 날짜 — 예보 없음' : WeatherApi.WEATHER_OUT_OF_RANGE_TEXT,
+    };
+  }
+  if (!isOnline()) return { state: 'offline', line: '오프라인 — 날씨는 온라인일 때 표시됩니다.' };
+  if (res.status === 'error') return { state: 'error', line: '날씨를 불러오지 못했어요 — 잠시 뒤 다시 확인합니다.' };
+  return { state: 'loading', line: '날씨 불러오는 중…' };
+}
+
+function renderTodayWeatherCard(m) {
+  const stops = adoptedContext(m.day).stops;
+  const info = dayWeatherInfo(m.day, stops);
+  const kicker = (m.phase === 'during' && !m.isPreview) ? '오늘 날씨' : '여행일 날씨';
+  const head = `${kicker} · Day ${m.day.dayNum} ${formatDateKo(m.day.date)}`;
+  if (info.state === 'ok') {
+    return `<div class="panel weather-card" data-weather-state="ok">
+      <div class="wc-head"><span class="wc-kicker">${esc(head)}</span>${info.rain ? '<span class="pill pill-warn">🌧 비 가능 — 플랜 B 확인</span>' : ''}</div>
+      <div class="wc-main"><span class="wc-icon">${esc(info.icon)}</span> <strong>${esc(info.label)}</strong> <span class="wc-line">${esc(info.line)}</span></div>
+      <div class="hint mt-4">${esc(WeatherApi.WEATHER_ATTRIBUTION)} · 참고용, 방문 전 재확인</div>
+    </div>`;
+  }
+  const extra = info.state === 'out-of-range' ? '<div class="hint mt-4">Open-Meteo 예보는 최대 16일이라 날짜가 가까워지면 자동으로 표시됩니다.</div>' : '';
+  return `<div class="panel weather-card" data-weather-state="${esc(info.state)}">
+    <div class="wc-head"><span class="wc-kicker">${esc(head)}</span></div>
+    <div class="wc-main"><span class="wc-line">🌦 ${esc(info.line)}</span></div>
+    ${extra}
+  </div>`;
+}
+
 // ---------- 오늘 화면 ----------
 
 function renderTodayView() {
@@ -503,6 +569,9 @@ function renderTodayView() {
     parts.push('<div class="panel empty-state">일차가 없습니다. 「일정」에서 데이터를 확인하세요.</div></div>');
     return parts.join('');
   }
+
+  // v1.6.0: 오늘(또는 여행 D-day 가까운 날)의 현지 날씨
+  parts.push(renderTodayWeatherCard(m));
 
   const nr = m.nextRow;
   if (nr) {
@@ -697,7 +766,7 @@ function offlineReadiness() {
 function renderPlanView() {
   const ctx = dayContext(ui.dayId);
   if (!ctx) return '<div class="page empty-state">일차가 없습니다.</div>';
-  const { day, variant, items, rows } = ctx;
+  const { day, variant, items, stops, rows } = ctx;
   ui.dayId = day.id;
   const days = store.getDays();
   const trip = store.getTrip();
@@ -734,6 +803,10 @@ function renderPlanView() {
   // Day 헤더
   const notAdopted = variant.id !== day.adoptedVariantId;
   const conflictSummary = summarizeConflicts(rows);
+  const wInfo = dayWeatherInfo(day, stops);
+  const weatherLine = wInfo.state === 'ok'
+    ? `${wInfo.icon} ${wInfo.label} · ${wInfo.line}`
+    : wInfo.line;
   parts.push(`
     <div class="day-head">
       <div class="day-head-top">
@@ -744,8 +817,15 @@ function renderPlanView() {
     : (day.label ? `<div class="day-head-date">${esc(day.label)}</div>` : '')}
         </div>
         <div class="day-head-actions">
+          <button class="btn btn-sm" data-action="day-route-all" title="이 날 인접 장소 구간을 한 번에 조회 (Google 길찾기 → 차량 OSRM · 도보 직선 추정)">🛣 이 날 구간 전체 조회</button>
+          <button class="btn btn-sm" data-action="day-time-fill" title="기준 시작 시각 + 체류 + 이동시간으로 뒤 유동 항목 시각을 미리보기로 제안 (고정·입력된 시각 보호)">🕒 시작 시각 채우기</button>
           <button class="btn btn-sm ${edit ? 'btn-primary' : ''}" data-action="toggle-edit">${edit ? '✓ 완료' : '⇅ 편집'}</button>
         </div>
+      </div>
+      <div class="day-weather" data-weather-state="${esc(wInfo.state)}">
+        <span class="dw-main">🌦 ${esc(weatherLine)}</span>
+        ${wInfo.rain ? '<span class="pill pill-warn">🌧 비 가능 — 플랜 B 확인</span>' : ''}
+        ${wInfo.state === 'ok' ? `<span class="hint dw-src">${esc(WeatherApi.WEATHER_ATTRIBUTION)} · 참고용</span>` : ''}
       </div>
       <div class="variant-row">
         ${day.variants.map((v) => {
@@ -1610,25 +1690,37 @@ function renderBudgetView() {
   const parts = [];
   parts.push('<div class="page">');
   parts.push('<h1 class="page-title">가계부</h1>');
-  parts.push('<div class="page-sub">다중 통화(KRW·IDR·USD·JPY) · 지출 시점 환율 스냅샷 · 참여자별 분담 · 자동 정산</div>');
+  const rateStatus = summarizeRateStatus(rates, CURRENCIES);
+  const ratePillCls = rateStatus.kind === 'auto' ? 'pill-ok' : (rateStatus.kind === 'manual' ? 'pill-muted' : 'pill-warn');
+  parts.push(`<div class="page-sub">다중 통화(${CURRENCIES.length}종) · 지출 시점 환율 스냅샷 · 참여자별 분담 · 자동 정산</div>`);
 
   // 환율
   parts.push(`<div class="panel">
-    <div class="panel-title">💱 통화 환율 <span class="pill pill-warn">예시값 — 사용 전 수정</span></div>
-    <div class="panel-sub">적용 환율은 지출을 저장할 때 함께 스냅샷으로 박힙니다. 나중에 환율을 바꿔도 이미 저장한 지출의 원화 환산은 바뀌지 않아요.</div>
+    <div class="panel-title">💱 통화 환율 <span class="pill ${ratePillCls}" data-rate-status="${esc(rateStatus.kind)}">${esc(rateStatus.label)}</span></div>
+    <div class="panel-sub">적용 환율은 지출을 저장할 때 함께 스냅샷으로 박힙니다. 나중에 환율을 바꾸거나 「최신 환율 불러오기」로 갱신해도 이미 저장한 지출의 원화 환산은 바뀌지 않아요.</div>
+    <div class="flex gap-8 flex-wrap items-center mb-8">
+      <button class="btn btn-primary" data-action="rates-fetch" title="무료·키 없는 환율 API(Frankfurter → ExchangeRate-API 보충)에서 최신 환율을 불러옵니다">🌐 최신 환율 불러오기</button>
+      <span class="hint">${rateStatus.missingCount ? `미입력 ${rateStatus.missingCount}개 — 불러오기로 채우거나 직접 입력하세요.` : (rateStatus.sampleCount ? `예시값 ${rateStatus.sampleCount}개가 남아 있어요.` : '모두 자동 조회 또는 수동 입력값입니다.')}</span>
+    </div>
     <div class="rate-grid">
       ${CURRENCIES.map((cur) => {
-    const r = rates.find((x) => x.cur === cur) || { cur, toKRW: cur === 'KRW' ? 1 : '', asOf: '' };
+    const r = rates.find((x) => x.cur === cur) || { cur, toKRW: cur === 'KRW' ? 1 : '', asOf: '', source: '' };
+    const srcLabel = cur === 'KRW' ? RATE_SOURCE_BASE : (r.source || '미입력');
+    const srcCls = isSampleRateSource(r.source) ? 'hint rb-src is-sample' : (isAutoRateSource(r.source) ? 'hint rb-src is-auto' : 'hint rb-src');
     return `<div class="rate-box">
-          <div class="rb-cur">${CURRENCY_SYMBOL[cur]} ${cur}</div>
+          <div class="rb-cur">${CURRENCY_SYMBOL[cur] || ''} ${cur}</div>
           <label class="hint">1 ${cur} = ? KRW</label>
           <input class="input input-sm mt-4" type="number" step="any" min="0" data-rate-cur="${cur}" value="${cur === 'KRW' ? 1 : (r.toKRW ?? '')}" ${cur === 'KRW' ? 'readonly' : ''}>
           <label class="hint">기준일</label>
           <input class="input input-sm mt-4" type="date" data-rate-date="${cur}" value="${esc(r.asOf || '')}" ${cur === 'KRW' ? 'readonly' : ''}>
+          <div class="${srcCls}">${esc(srcLabel)}</div>
         </div>`;
   }).join('')}
     </div>
-    <button class="btn btn-primary mt-8" data-action="save-rates">환율 저장</button>
+    <div class="flex gap-8 mt-8 flex-wrap items-center">
+      <button class="btn btn-primary" data-action="save-rates">환율 저장</button>
+      <span class="hint">자동 조회가 안 되는 통화는 직접 입력하세요. 환율표 저장은 새 지출부터 적용됩니다.</span>
+    </div>
   </div>`);
 
   // 지출 추가
@@ -1778,13 +1870,14 @@ function renderShareView() {
       <div class="hint mt-8">거부 규칙: 버전·tripId·baseRevision 불일치 / 없는 id / 잘못된 좌표·시각 / 결제·권한·바우처·회원 변경은 거부하고, 누락 필드는 삭제로 해석하지 않습니다.</div>
     </div>`);
 
-  // 4) PDF·인쇄 / ICS / CSV
+  // 4) 동행자용 단일 HTML · PDF·인쇄 / ICS / CSV
   parts.push(`
     <div class="panel">
-      <div class="panel-title">🖨 일정표 PDF·인쇄 · 캘린더 · 가계부 CSV</div>
-      <div class="panel-sub">PDF·인쇄는 지도 타일 없이도 만들어집니다. A/B 대안은 채택안만 출력하며, 동행자용은 예약번호·개인 메모가 항상 빠집니다.</div>
+      <div class="panel-title">📩 동행자용 단일 HTML · 🖨 일정표 PDF·인쇄 · 캘린더 · 가계부 CSV</div>
+      <div class="panel-sub">📩 <strong>동행자용 단일 HTML</strong>은 파일 1개로 <strong>받은 사람 누구나 열람·전달</strong>할 수 있어요 — 비밀번호·앱 설치 없이 브라우저에서 바로 열고, 인터넷 없이도 화면은 열려요(일차별 탭·오프라인 순서도·지도/길찾기 링크 포함, 예약번호·개인 메모·바우처·사진·현지 개인 연락처 제외). 공유 시트를 지원하는 기기(안드로이드 등)는 카톡·문자로 바로 보내고, 미지원 기기는 파일로 저장합니다. PDF·인쇄는 지도 타일 없이도 만들어지며 A/B 대안은 채택안만 출력해요.</div>
       <div class="flex gap-8 flex-wrap">
-        <button class="btn btn-primary" data-action="open-print-modal">🖨 일정표 PDF·인쇄 미리보기</button>
+        <button class="btn btn-primary" data-action="share-html" title="동행자용 단일 HTML 일정표를 공유 시트로 보내거나 파일로 저장">📩 동행자용 단일 HTML 공유/저장</button>
+        <button class="btn" data-action="open-print-modal">🖨 일정표 PDF·인쇄 미리보기</button>
         <button class="btn" data-action="ics-export">📅 .ics 내보내기 (채택안만)</button>
         <button class="btn" data-action="csv-export">📊 가계부 CSV</button>
       </div>
@@ -2341,6 +2434,10 @@ function renderModal() {
     root.innerHTML = renderPrintModal(m);
     return;
   }
+  if (m.type === 'time-plan') {
+    root.innerHTML = renderTimePlanModal(m);
+    return;
+  }
   if (m.type === 'promote-wish') {
     const days = store.getDays();
     root.innerHTML = `
@@ -2546,6 +2643,29 @@ function renderPrintModal(m) {
 }
 
 // ---------- 동작(액션) ----------
+
+function renderTimePlanModal(m) {
+  const p = m.plan || {};
+  const changes = p.changes || [];
+  const prot = p.protectedItems || [];
+  const conflicts = p.conflicts || [];
+  const warnings = p.warnings || [];
+  return `
+    <div class="modal modal-wide" role="dialog" aria-modal="true">
+      <div class="modal-head"><div class="modal-title">🕒 시작 시각 일괄 배치 미리보기</div><button class="icon-btn" data-action="modal-close">✕</button></div>
+      <div class="modal-body">
+        <div class="hint mb-8">Day ${esc(String(m.dayNum ?? ''))} · 기준: <strong>${esc(p.anchor ? p.anchor.title : '')}</strong> 시작 ${esc(p.anchor ? p.anchor.startTime : '')} + 체류·이동·여유. 🔒 고정 항목과 이미 입력한 시각은 덮어쓰지 않고 보호합니다. 적용 후 ↶ 되돌리기 1단계로 취소할 수 있어요.</div>
+        ${changes.length ? `<div class="section-label">채울 유동 항목 ${changes.length}곳</div>${changes.map((c) => `<div class="settle-person"><span class="grow">${esc(c.title)}</span><span class="pill pill-muted">미정</span> → <span class="pill pill-ok">${esc(c.to)}${c.dayOffset ? ` (+${c.dayOffset}일)` : ''}</span></div>`).join('')}` : '<div class="notice notice-warn">채울 유동 항목이 없어요.</div>'}
+        ${prot.length ? `<div class="section-label">보호된 항목 ${prot.length}곳 — 유지</div>${prot.map((x) => `<div class="history-item"><span class="grow">${esc(x.title)}</span><span class="muted nowrap">${esc(x.reason)} · ${esc(x.startTime || '시각 미정')}</span></div>`).join('')}` : ''}
+        ${conflicts.length ? `<div class="notice notice-warn mt-8">${conflicts.map((t) => `⚠ ${esc(t)}`).join('<br>')}</div>` : ''}
+        ${warnings.length ? `<div class="notice mt-8">${warnings.map((t) => `• ${esc(t)}`).join('<br>')}</div>` : ''}
+      </div>
+      <div class="modal-foot">
+        <button class="btn" data-action="modal-close">취소</button>
+        <button class="btn btn-primary" data-action="time-plan-apply" ${changes.length ? '' : 'disabled'}>${changes.length}곳 시각 적용</button>
+      </div>
+    </div>`;
+}
 
 function openStopSheet(stopId, tab = 'info') {
   ui.sheet = { stopId, tab };
@@ -3343,6 +3463,57 @@ const actions = {
     if (typeof GMapApi.closeGoogleInfoWindow === 'function') GMapApi.closeGoogleInfoWindow();
   },
 
+  // ---------- v1.6.0: 하루 구간 일괄 조회 · 시작 시각 일괄 배치 ----------
+  'day-route-all': async () => {
+    const ctx = dayContext(ui.dayId);
+    if (!ctx) return;
+    const pairs = DayPlanApi.collectRoutePairs(ctx.stops, store.legLookup());
+    if (!pairs.length) { toast('좌표가 있는 인접 장소 구간이 없어요. 장소에 좌표를 넣으면 일괄 조회할 수 있어요.', 'warn', 4200); return; }
+    toast(`이 날 구간 ${pairs.length}개 조회 중…`);
+    const res = await DayPlanApi.runDayRouteBatch({
+      pairs,
+      hasGoogle: hasGoogleMapActive(),
+      googleMulti: (pts, tm) => GMapApi.queryGoogleDirectionsMulti(pts, tm),
+      googleSingle: (from, to, tm) => GMapApi.queryGoogleDirections(from, to, tm),
+      osrm: (from, to) => MapApi.queryOSRM(from, to),
+      now: () => isoNow(),
+    });
+    if (res.updates.length) await store.applyLegUpdates(res.updates, { label: '이 날 구간 전체 조회' });
+    const s = res.stats;
+    const bits = [];
+    if (s.google) bits.push(`Google ${s.google}`);
+    if (s.osrm) bits.push(`OSRM 차량 ${s.osrm}`);
+    if (s.straight) bits.push(`직선 추정 ${s.straight}`);
+    if (s.failed) bits.push(`미조회 ${s.failed}`);
+    if (res.updates.length) {
+      toast(`이 날 구간 ${res.updates.length}개를 조회했어요 (${bits.join(' · ')}). 「🕒 시작 시각 채우기」로 시각을 이어서 배치할 수 있어요.`, 'ok', 5200);
+      if (res.failed.length) toast(`미조회 ${res.failed.length}개: ${res.failed[0].reason}`, 'warn', 5400);
+    } else {
+      toast(`조회한 구간이 없어요${bits.length ? ` (${bits.join(' · ')})` : ''}${res.failed[0] ? ` — ${res.failed[0].reason}` : ''}`, 'warn', 5400);
+    }
+  },
+
+  'day-time-fill': () => {
+    const ctx = dayContext(ui.dayId);
+    if (!ctx) return;
+    const plan = DayPlanApi.planStartTimes(ctx.rows);
+    if (!plan.ok) { toast(plan.reason, 'warn', 4800); return; }
+    if (!plan.changes.length && !plan.conflicts.length && !plan.warnings.length) {
+      toast('뒤에 채울 유동 항목이 없어요 (이미 시각이 있거나 고정된 항목만 있어요).', 'warn', 4400);
+      return;
+    }
+    ui.modal = { type: 'time-plan', plan, dayId: ctx.day.id, dayNum: ctx.day.dayNum };
+  },
+
+  'time-plan-apply': async () => {
+    const m = ui.modal;
+    if (!m || m.type !== 'time-plan') return;
+    const applied = await store.applyStartTimePlan(m.plan.changes, { label: '시작 시각 일괄 배치' });
+    ui.modal = null;
+    if (applied.length) toast(`${applied.length}곳의 시작 시각을 채웠어요. ↶ 되돌리기 1단계로 취소할 수 있어요.`, 'ok', 4400);
+    else toast('적용할 항목이 없었어요.', 'warn');
+  },
+
   'leg-route': async (el) => {
     const fromId = el.dataset.from;
     const toId = el.dataset.to;
@@ -3497,18 +3668,46 @@ const actions = {
   // 가계부
   'save-rates': async () => {
     const trip = store.getTrip();
+    const prevRates = trip.currencyRates || [];
     const next = [];
     for (const cur of CURRENCIES) {
-      const prev = trip.currencyRates.find((r) => r.cur === cur) || { cur, toKRW: cur === 'KRW' ? 1 : 0, asOf: '', source: '' };
-      if (cur === 'KRW') { next.push({ cur: 'KRW', toKRW: 1, asOf: prev.asOf || '', source: '기준' }); continue; }
+      const prev = prevRates.find((r) => r.cur === cur) || null;
+      if (cur === 'KRW') { next.push({ cur: 'KRW', toKRW: 1, asOf: (prev && prev.asOf) || '', source: RATE_SOURCE_BASE }); continue; }
       const rateEl = $(`[data-rate-cur="${cur}"]`);
       const dateEl = $(`[data-rate-date="${cur}"]`);
-      const toKRW = Number(rateEl ? rateEl.value : prev.toKRW);
+      const raw = rateEl ? String(rateEl.value || '').trim() : '';
+      if (raw === '') {
+        // v1.6.0: 15종 중 입력하지 않은 통화는 기존 값이 있으면 보존, 없으면 비워 둔다
+        if (prev && Number(prev.toKRW) > 0) next.push({ ...prev, cur });
+        continue;
+      }
+      const toKRW = Number(raw);
       if (!Number.isFinite(toKRW) || toKRW <= 0) { toast(`${cur} 환율을 0보다 크게 입력하세요.`, 'warn'); return; }
-      next.push({ cur, toKRW, asOf: dateEl ? dateEl.value : (prev.asOf || ''), source: 'manual' });
+      const asOf = dateEl ? dateEl.value : ((prev && prev.asOf) || '');
+      const unchanged = !!(prev && Number(prev.toKRW) === toKRW && String(prev.asOf || '') === String(asOf || ''));
+      const source = (unchanged && prev.source && !isSampleRateSource(prev.source)) ? prev.source : RATE_SOURCE_MANUAL;
+      next.push({ cur, toKRW, asOf, source });
     }
     await store.updateRates(next, { label: '환율 수정' });
     toast('환율을 저장했어요. 새 지출부터 새 환율이 스냅샷으로 적용됩니다.', 'ok');
+  },
+  'rates-fetch': async () => {
+    const trip = store.getTrip();
+    if (!isOnline()) { toast('오프라인 상태예요 — 환율을 불러오려면 인터넷에 연결해 주세요.', 'warn', 4200); return; }
+    const fetchImpl = typeof fetch === 'function' ? fetch : null;
+    toast('최신 환율 불러오는 중…');
+    const res = await fetchLatestRates({ currencies: CURRENCIES, fetchImpl });
+    if (!res.ok) {
+      toast((res.errors && res.errors[0]) || '환율을 불러오지 못했어요 — 수동으로 입력해 주세요.', 'warn', 4600);
+      return;
+    }
+    const next = mergeFetchedRates(trip.currencyRates || [], res, { currencies: CURRENCIES });
+    await store.updateRates(next, { label: '최신 환율 불러오기' });
+    const n = Object.keys(res.rates).length;
+    const uns = res.unsupported || [];
+    const bits = [`${n}개 통화 환율을 불러왔어요 (기준일 ${res.asOf || '-'}${res.source ? ` · ${res.source}` : ''})`];
+    if (uns.length) bits.push(`${uns.join('·')} 자동 조회 미지원 — 수동 입력`);
+    toast(`${bits.join(' · ')}. 새 지출부터 적용되고 이미 저장된 지출 스냅샷은 그대로예요.`, uns.length ? 'warn' : 'ok', 5600);
   },
   'expense-add': async () => {
     const title = val('#ex-title').trim();
@@ -3615,6 +3814,21 @@ const actions = {
     const { ics, count, skipped } = buildICS(store);
     downloadFile(exportFilename(store, '일정', 'ics'), ics, 'text/calendar;charset=utf-8');
     toast(`채택안 ${count}개 일정을 .ics로 내보냈어요${skipped ? ` (시각 미정 ${skipped}개 제외)` : ''}.`, 'ok');
+  },
+  'share-html': async () => {
+    const trip = store.getTrip();
+    const html = buildCompanionHtml(store);
+    const filename = exportFilename(store, '동행자용일정표', 'html');
+    const nav = (typeof navigator !== 'undefined') ? navigator : null;
+    const res = await shareHtmlFile({
+      html, filename,
+      title: `${trip.title || '여행'} · 동행자용 일정표`,
+      text: '동행자용 일정표 — 받은 사람 누구나 열람·전달할 수 있어요. 예약번호·개인 메모·바우처·사진·연락처 제외.',
+      nav, download: downloadFile,
+    });
+    if (res.via === 'share') toast('공유 시트를 열었어요 — 카톡·문자 등으로 보내 보세요.', 'ok');
+    else if (res.cancelled) toast('공유를 취소했어요.');
+    else toast(`공유 시트를 지원하지 않아 파일로 저장했어요: ${filename}`, 'ok', 4800);
   },
   'open-print-modal': () => openPrintModal(),
   'print-run': () => {

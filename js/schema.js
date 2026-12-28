@@ -1,7 +1,7 @@
 // js/schema.js — 앱 전역 상수 · 스키마 버전 · 카테고리/모드 정의
 // (공유 여행 플래너 PWA · Phase 1 MVP · schemaVersion trip-planner-v1.1)
 
-export const APP_VERSION = '1.5.1';
+export const APP_VERSION = '1.6.0';
 export const SCHEMA_VERSION = 'trip-planner-v1.1';
 export const DB_NAME = 'trip_planner_v1';
 // v2: 다중 여행 스냅샷 저장소('trips') 추가 (기존 단일 여행 데이터는 자동 마이그레이션)
@@ -48,8 +48,15 @@ export const BOOKING_STATUS = [
   '취소',
 ];
 
-export const CURRENCIES = ['KRW', 'IDR', 'USD', 'JPY'];
-export const CURRENCY_SYMBOL = Object.freeze({ KRW: '₩', IDR: 'Rp', USD: '$', JPY: '¥' });
+// v1.6.0: 주요 여행 통화 15종 (가계부 통화 선택·환율표·자동 환율 조회 공통)
+export const CURRENCIES = [
+  'KRW', 'IDR', 'USD', 'JPY', 'EUR', 'THB', 'VND', 'GBP',
+  'CNY', 'TWD', 'SGD', 'AUD', 'HKD', 'PHP', 'MYR',
+];
+export const CURRENCY_SYMBOL = Object.freeze({
+  KRW: '₩', IDR: 'Rp', USD: '$', JPY: '¥', EUR: '€', THB: '฿', VND: '₫', GBP: '£',
+  CNY: '¥', TWD: 'NT$', SGD: 'S$', AUD: 'A$', HKD: 'HK$', PHP: '₱', MYR: 'RM',
+});
 
 export const DEFAULT_TZS = Object.freeze({ home: 'Asia/Seoul', local: 'Asia/Makassar' });
 
@@ -68,12 +75,20 @@ export const DEFAULT_ROUNDING_RULE = '1원 단위 반올림, 잔액은 결제자
 
 // OSRM(차량 대체 경로) 정책 관련 상수 — v1.5.0: Nominatim·OSM 타일·Leaflet CDN 제거
 export const OSRM_ENDPOINT = 'https://router.project-osrm.org/route/v1/driving';
+
+// v1.6.0 외부 무료 API (키 없음 · 교차 출처라 SW 캐시 대상에서도 제외)
+export const WEATHER_API_HOST = 'api.open-meteo.com';
+export const RATES_API_HOSTS = ['api.frankfurter.dev', 'open.er-api.com'];
 export const OSRM_MIN_INTERVAL_MS = 1000;
 
-// 서비스 워커가 절대 캐시하지 않는 외부 호스트 (OSRM 경로 · Google Maps JS API · Places API)
+// 서비스 워커가 절대 캐시하지 않는 외부 호스트
+// (OSRM 경로 · Google Maps JS API · Places API · Open-Meteo 날씨 · 무료 환율 API)
 export const NO_CACHE_HOSTS = [
   'router.project-osrm.org',
   'maps.googleapis.com',
   'places.googleapis.com',
   'maps.gstatic.com',
+  'api.open-meteo.com',
+  'api.frankfurter.dev',
+  'open.er-api.com',
 ];
