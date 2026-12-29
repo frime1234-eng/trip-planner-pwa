@@ -932,33 +932,15 @@ let gmapPoiClickEnabled = true; // 명시적 좌표 찍기 모드(📍 핀 찍�
 let gmapCallbacks = {};
 let lastMountError = '';
 
-// ---------- v1.9.0: 다크 글래스 테마 지도 스타일 ----------
-// mapId 를 쓰지 않는 일반 지도에서만 적용되는 클래식 스타일 배열이다(클라우드 지도 스타일 아님).
-// 클래식 라이트로 전환하면 styles 를 빈 배열로 되돌려 기본 밝은 지도로 복귀한다.
-// 핀·InfoWindow·POI 클릭·동선 등 기존 동작은 스타일과 무관하게 그대로 동작한다.
-export const DARK_GLASS_MAP_STYLE = Object.freeze([
-  { elementType: 'geometry', stylers: [{ color: '#0e1627' }] },
-  { elementType: 'labels.text.fill', stylers: [{ color: '#9fb0c9' }] },
-  { elementType: 'labels.text.stroke', stylers: [{ color: '#0b1220' }] },
-  { elementType: 'labels.icon', stylers: [{ visibility: 'off' }] },
-  { featureType: 'administrative', elementType: 'geometry', stylers: [{ color: '#3a4a66' }] },
-  { featureType: 'administrative.land_parcel', stylers: [{ visibility: 'off' }] },
-  { featureType: 'poi', elementType: 'geometry', stylers: [{ color: '#16233a' }] },
-  { featureType: 'poi', elementType: 'labels.text.fill', stylers: [{ color: '#7d93b2' }] },
-  { featureType: 'poi.park', elementType: 'geometry', stylers: [{ color: '#102e33' }] },
-  { featureType: 'poi.park', elementType: 'labels.text.fill', stylers: [{ color: '#6ea8a0' }] },
-  { featureType: 'road', elementType: 'geometry', stylers: [{ color: '#1c2a44' }] },
-  { featureType: 'road', elementType: 'geometry.stroke', stylers: [{ color: '#0c1526' }] },
-  { featureType: 'road', elementType: 'labels.text.fill', stylers: [{ color: '#8fa3c2' }] },
-  { featureType: 'road.highway', elementType: 'geometry', stylers: [{ color: '#2a3d63' }] },
-  { featureType: 'road.highway', elementType: 'geometry.stroke', stylers: [{ color: '#16243f' }] },
-  { featureType: 'transit', elementType: 'geometry', stylers: [{ color: '#1b2a45' }] },
-  { featureType: 'water', elementType: 'geometry', stylers: [{ color: '#0a1b33' }] },
-  { featureType: 'water', elementType: 'labels.text.fill', stylers: [{ color: '#5b84b8' }] },
-]);
+// ---------- v1.9.1: 지도 스타일 오버라이드 없음 (다크 글래스에서도 클래식 Google 지도 타일) ----------
+// v1.9.0의 커스텀 다크 스타일 배열은 다크 글래스 모드에서 지도에 한글 라벨·범례가 보이지 않는
+// 문제가 있어 걷어냈다. 이제 두 테마 모두 Google Maps 기본(클래식) 타일/스타일을 그대로 써서
+// 한글 지명·범례·POI 아이콘이 또렷하게 보인다.
+// setGoogleMapDarkMode 는 호환용으로 값만 기록하고, 어떤 지도 스타일도 적용하지 않는다.
+export const DARK_GLASS_MAP_STYLE = Object.freeze([]);
 let gmapDarkMode = false;
 
-/** 다크 글래스 모드 on/off (다음 mountGoogleMap 부터 적용) */
+/** 호환용: 값을 기록만 하고 지도 스타일에는 쓰지 않는다 (v1.9.1부터 항상 클래식 지도) */
 export function setGoogleMapDarkMode(enabled) {
   gmapDarkMode = !!enabled;
   return gmapDarkMode;
@@ -966,18 +948,20 @@ export function setGoogleMapDarkMode(enabled) {
 export function isGoogleMapDarkMode() {
   return gmapDarkMode;
 }
-/** 현재 테마에 맞는 지도 styles 배열 (다크 글래스만 · 클래식 라이트는 null → 기본 스타일) */
+/** v1.9.1: 테마와 무관하게 항상 null — Google 지도 기본(클래식) 스타일 */
 export function getGoogleMapStyleForTheme() {
-  return gmapDarkMode ? DARK_GLASS_MAP_STYLE : null;
+  return null;
 }
-/** 이미 마운트된 지도에 테마 스타일을 즉시 반영 (지도가 없으면 false) */
+/** 이미 마운트된 지도에 남아 있는 커스텀 styles 가 있으면 비워 기본(클래식) 지도로 되돌린다 (지도가 없으면 false) */
 export function applyGoogleMapTheme() {
   if (!gmap) return false;
-  const styles = gmapDarkMode ? DARK_GLASS_MAP_STYLE : [];
   try {
-    if (typeof gmap.setOptions === 'function') { gmap.setOptions({ styles }); return true; }
-    if (gmap.opts && typeof gmap.opts === 'object') { gmap.opts.styles = styles; return true; }
-  } catch (e) { /* 지도 스타일 적용 실패는 무시 — 기본 스타일로 동작 */ }
+    if (typeof gmap.setOptions === 'function') { gmap.setOptions({ styles: [] }); return true; }
+    if (gmap.opts && typeof gmap.opts === 'object') {
+      if (gmap.opts.styles) gmap.opts.styles = [];
+      return true;
+    }
+  } catch (e) { /* 지도 스타일 초기화 실패는 무시 — 기본 스타일로 동작 */ }
   return false;
 }
 
@@ -1310,8 +1294,7 @@ export function mountGoogleMap(el, cbs = {}) {
   // legacy Marker 도 못 쓴다 — 비어 있으면 일반 지도 + legacy Marker 로 번호 핀·동선·클릭·드래그를 그린다.
   const configuredMapId = getConfiguredMapId();
   if (configuredMapId) options.mapId = configuredMapId;
-  // v1.9.0: 다크 글래스 테마면 어두운 지도 스타일 (mapId 없는 일반 지도에서만)
-  else if (gmapDarkMode) options.styles = DARK_GLASS_MAP_STYLE;
+  // v1.9.1: 지도 styles 옵션을 주지 않는다 — 다크 글래스·클래식 모두 Google 기본(클래식) 지도 타일
 
   try {
     gmap = new MapCtor(el, options);
@@ -1359,6 +1342,11 @@ export function mountGoogleMap(el, cbs = {}) {
 
 export function getGoogleMapInstance() {
   return gmap;
+}
+
+/** v1.9.1: 현재 지도가 마운트된 컨테이너 요소 (없으면 null) — 탭 전환 시 지도 정리용 */
+export function getGoogleMapMountedElement() {
+  return gmapMountedEl;
 }
 
 export function getGoogleMapMarkerCount() {

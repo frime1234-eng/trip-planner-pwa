@@ -1342,7 +1342,7 @@ html[data-skin="glass"] .route-next-leg { background: rgba(10, 17, 33, .86); bor
 .route-foot .hint { flex: 1 1 auto; min-width: 140px; }
 
 /* 날씨 · 환율 · 항공 타일 */
-.tiles-card .dash-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(126px, 1fr)); gap: 10px; }
+.tiles-card .dash-tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(126px, 1fr)); gap: 10px; align-items: start; }
 .dash-tiles .glass-tile { margin: 0; }
 .dash-tiles .weather-card { margin-bottom: 0; }
 .glass-tile {
@@ -1557,4 +1557,46 @@ html[data-skin="glass"] .toast.toast-danger { background: #7f1d1d; }
   .dash-tiles { grid-template-columns: 1fr 1fr; }
   .candidate-grid { grid-template-columns: 1fr; }
   .budget-bar-row { grid-template-columns: 54px minmax(0, 1fr) 32px 66px; gap: 6px; }
+}
+
+/* =====================================================================
+   v1.9.1 — 오늘 화면 4건 개선
+   · 우측 열 하단 「다음 날 미리보기」 카드 (데스크톱 3열 빈칸 채우기)
+   · 환율 보기 통화 선택(오늘 타일 · 가계부 환율 패널) + 간편 환산
+   · 오늘 탭 동선 Google 지도 (일정 탭 지도와 분리 · 탭 전환 시 정리)
+   ===================================================================== */
+
+/* 다음 날 미리보기 카드 */
+.nextday-card .nd-list { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
+.nextday-card .nd-item { display: flex; align-items: center; gap: 9px; padding: 7px 9px; border-radius: 10px; background: var(--surface-2); border: 1px solid var(--line); min-width: 0; }
+.nextday-card .nd-num { width: 22px; height: 22px; border-radius: 50%; color: #fff; font-size: 11.5px; font-weight: 800; display: inline-flex; align-items: center; justify-content: center; flex: 0 0 auto; }
+.nextday-card .nd-main { min-width: 0; display: flex; flex-direction: column; gap: 1px; flex: 1 1 auto; }
+.nextday-card .nd-title { font-size: 12.5px; font-weight: 700; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nextday-card .nd-sub { font-size: 10.5px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.nextday-card .nd-more { margin-top: 6px; }
+
+/* 환율 보기 통화 선택 + 간편 환산 */
+.rate-tile { gap: 4px; }
+.rate-tile .rate-cur-select { width: 100%; margin-top: 2px; }
+.rate-tile .rate-more { padding-left: 0; padding-right: 0; }
+.rate-calc { display: flex; flex-direction: column; gap: 3px; width: 100%; margin-top: 4px; }
+.rate-calc .input { width: 100%; }
+.rate-calc-result { font-variant-numeric: tabular-nums; }
+.rate-picker { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; padding: 10px 12px; margin-bottom: 8px; border-radius: 12px; background: var(--surface-2); border: 1px solid var(--line); }
+.rate-picker-val { font-weight: 800; font-size: 13.5px; font-variant-numeric: tabular-nums; }
+.rate-picker-amt { width: 140px; max-width: 45%; }
+.rate-box.is-selected { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
+html[data-skin="glass"] .rate-box.is-selected { border-color: #22d3ee; box-shadow: 0 0 0 2px rgba(34, 211, 238, .22); }
+
+/* 오늘 탭 동선 Google 지도 */
+.today-route-map-slot { min-height: 260px; }
+.today-route-map { width: 100%; height: 260px; }
+.route-preview.is-map .route-next-leg { z-index: 2; }
+html[data-skin="glass"] .route-preview.is-map { background: #e5e3df; }
+@media (max-width: 640px) {
+  .today-route-map-slot { min-height: 230px; }
+  .today-route-map { height: 230px; }
+}
+@media (min-width: 900px) and (max-width: 1239px) {
+  .dash-col-right > .nextday-card { grid-column: 1 / -1; }
 }

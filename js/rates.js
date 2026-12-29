@@ -46,6 +46,17 @@ export function invertPerBase(perBase) {
   return roundRate(1 / n);
 }
 
+/**
+ * v1.9.1: 환율 보기 통화 선택 → 간편 환산 (1 통화 = ? KRW).
+ * 금액·환율이 0 이하이거나 숫자가 아니면 null. 원 단위 반올림.
+ */
+export function convertToKRW(amount, toKRW) {
+  const a = Number(amount);
+  const r = Number(toKRW);
+  if (!Number.isFinite(a) || !Number.isFinite(r) || a <= 0 || r <= 0) return null;
+  return Math.round(a * r);
+}
+
 const isoDate = (s) => (typeof s === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(s) ? s : '');
 
 /** Frankfurter latest 응답(기준 KRW) 파싱 */

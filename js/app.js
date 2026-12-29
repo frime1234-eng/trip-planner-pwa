@@ -28,7 +28,7 @@ import * as WeatherApi from './weather.js';
 import * as DayPlanApi from './dayroutes.js';
 import {
   fetchLatestRates, mergeFetchedRates, summarizeRateStatus, isAutoRateSource, isSampleRateSource,
-  RATE_SOURCE_BASE, RATE_SOURCE_MANUAL, RATE_SOURCE_SAMPLE,
+  convertToKRW, RATE_SOURCE_BASE, RATE_SOURCE_MANUAL, RATE_SOURCE_SAMPLE,
 } from './rates.js';
 import { isUnlocked, markUnlocked, clearUnlocked } from './auth.js';
 import { createGate } from './gate.js';
@@ -40,6 +40,7 @@ import {
 import {
   computeProgress, buildProgressRing, travelTotals, buildBudgetSummary, buildDonutSvg,
   buildChecklistProgress, rankCandidates, buildBookingSummary, extractFlights, buildRoutePreviewSvg,
+  buildNextDaySummary,
 } from './dashboard.js';
 
 const UI_KEY = 'trip_app_ui_v1';
@@ -69,6 +70,8 @@ const ui = {
   me: 'm1',
   theme: 'auto',
   skin: loadSkin(), // v1.9.0: 'glass'(다크 글래스 · 기본) | 'classic'(클래식 라이트)
+  rateCur: 'IDR', // v1.9.1: 환율 보기 통화 선택 (오늘 타일 · 가계부 공용)
+  rateAmount: '', // v1.9.1: 환율 간편 환산 입력 금액
   pinMode: false,
   previewPin: null,
   search: {
@@ -101,6 +104,9 @@ let appStarted = false; // store.init·이벤트 등록을 한 번만 하기 위
 let gate = null;
 let mapCanvasEl = null;
 let lastMapFitKey = '';
+let todayMapCanvasEl = null; // v1.9.1: 오늘 탭 동선 지도 캔버스 (일정 탭 지도와 분리 · 탭 전환 시 정리)
+let lastTodayMapFitKey = '';
+let lastTodayMapSig = ''; // v1.9.1: 오늘 지도에 그린 데이터 서명 — 30초 시계 재렌더 때 핀을 불필요하게 다시 그리지 않는다
 let dragStopId = null;
 let photoBusy = false;
 const weatherPending = new Set(); // 좌표별 날씨 요청 1회만 — 렌더마다 fetch 가 쌓이지 않게
@@ -127,6 +133,7 @@ function saveUI() {
     localStorage.setItem(UI_KEY, JSON.stringify({
       view: ui.view, dayId: ui.dayId, mapScope: ui.mapScope, mapMode: ui.mapMode,
       mapCollapsed: ui.mapCollapsed, me: ui.me, theme: ui.theme,
+      rateCur: ui.rateCur,
       exportOpts: ui.exportOpts, printOpts: ui.printOpts, lastBackupAt: ui.lastBackupAt,
     }));
   } catch (e) { /* localStorage 불가 무시 */ }
@@ -142,6 +149,7 @@ function loadUI() {
     if (typeof raw.mapCollapsed === 'boolean') ui.mapCollapsed = raw.mapCollapsed;
     if (typeof raw.me === 'string') ui.me = raw.me;
     if (['auto', 'light', 'dark'].includes(raw.theme)) ui.theme = raw.theme;
+    if (CURRENCIES.includes(raw.rateCur) && raw.rateCur !== 'KRW') ui.rateCur = raw.rateCur;
     if (raw.exportOpts && typeof raw.exportOpts === 'object') ui.exportOpts = { ...ui.exportOpts, ...raw.exportOpts };
     if (raw.printOpts && typeof raw.printOpts === 'object') ui.printOpts = { ...ui.printOpts, ...raw.printOpts };
     if (typeof raw.lastBackupAt === 'string') ui.lastBackupAt = raw.lastBackupAt;
@@ -157,9 +165,9 @@ function applyTheme() {
   const meta = document.querySelector('meta[name="theme-color"]');
   if (meta) meta.setAttribute('content', skinThemeColor(rt.skin));
   if (document.body && document.body.classList) document.body.classList.toggle('is-skin-classic', rt.skin === SKIN_CLASSIC);
-  // Google 지도(다크 글래스에서만 어두운 스타일 · 클래식 라이트는 기본 밝은 스타일)
+  // v1.9.1: 지도는 두 테마 모두 클래식 Google 지도 타일/스타일 그대로 (다크 스타일 오버라이드 제거 — 한글 라벨·범례 유지)
   try {
-    GMapApi.setGoogleMapDarkMode(rt.skin === SKIN_GLASS);
+    GMapApi.setGoogleMapDarkMode(false);
     GMapApi.applyGoogleMapTheme();
   } catch (e) { /* 지도 엔진 미로드 무시 */ }
 }
@@ -213,7 +221,11 @@ function destroyMapEngines() {
   // 모바일 전체 화면 지도 캔버스(#mm-map-canvas)의 이전 자식도 비운다
   const mmCanvas = typeof document !== 'undefined' ? document.getElementById('mm-map-canvas') : null;
   if (mmCanvas) mmCanvas.innerHTML = '';
+  // v1.9.1: 오늘 탭 동선 지도 캔버스도 비운다
+  if (todayMapCanvasEl) todayMapCanvasEl.innerHTML = '';
   lastMapFitKey = '';
+  lastTodayMapFitKey = '';
+  lastTodayMapSig = '';
 }
 
 /** 오류 원인 문구에 API 키 원문이 섞이지 않도록 지우고 길이를 제한한다 (mount-error 표시용 안전장치) */
@@ -463,6 +475,8 @@ function render() {
   renderSheet();
   renderModal();
   if (ui.view === 'plan') afterRenderPlan();
+  else if (ui.view === 'today') afterRenderToday();
+  else cleanupTodayRouteMap();
   if (searchFocus) restoreSearchFocus(searchFocus);
 }
 
@@ -631,6 +645,7 @@ function renderTodayView() {
   parts.push('<div class="dash-col dash-col-right">');
   parts.push(renderDashBudgetCard());
   parts.push(renderDashBookingCard());
+  parts.push(renderDashNextDayCard(m)); // v1.9.1: 우측 열 하단 빈칸 — 다음 날 미리보기
   parts.push('</div>');
   parts.push('</div>'); // dash-grid
 
@@ -884,12 +899,15 @@ function renderDashScheduleCard(m, progress, live) {
     <div class="tp-foot hint">시간 기둥을 누르면 시간만 바꾸는 팝업이, 카드를 누르면 장소 상세가 열려요. · 완료 ${progress.done}/${progress.total}</div></section>`;
 }
 
-/** 동선 지도 미리보기 카드 — 지도 API 를 부르지 않는 배경 없는 SVG 프리뷰 + 「일정」 탭의 실제 지도 열기 */
+/** 동선 지도 카드 — Google 지도가 활성·온라인이면 실제 지도(번호 핀·동선), 아니면 SVG 프리뷰 폴백 (v1.9.1) */
 function renderDashRouteCard(m, travel) {
-  const svg = buildRoutePreviewSvg(m.rows, { width: 560, height: 250, title: `Day ${m.day.dayNum} 동선 미리보기` });
   const cats = CAT_ORDER.filter((c) => m.rows.some((r) => (r.stop.cat || 'etc') === c));
   const distBits = [travel.knownMeters ? `총 이동 ${formatDistance(travel.meters)}` : '이동 거리 미확인'];
   if (travel.knownMinutes) distBits.push(`이동 ${formatDuration(travel.minutes)}`);
+  const hasCoord = m.rows.some((r) => r && r.stop && isValidLat(r.stop.lat) && isValidLng(r.stop.lng));
+  // v1.9.1: 오늘 탭 동선 지도 — Google Maps 가 준비돼 있으면 실제 지도를 마운트하고, 아니면 SVG 폴백
+  const mapOn = hasGoogleMapActive() && hasCoord;
+  const svg = mapOn ? '' : buildRoutePreviewSvg(m.rows, { width: 560, height: 250, title: `Day ${m.day.dayNum} 동선 미리보기` });
   let nextLegHtml = '';
   if (m.nextRow && m.nextRow.index > 0) {
     const r = m.nextRow;
@@ -901,23 +919,67 @@ function renderDashRouteCard(m, travel) {
       <button class="btn btn-sm btn-ghost" data-action="open-stop" data-id="${r.stop.id}" aria-label="다음 장소 상세 보기">→</button>
     </div>`;
   }
+  const previewBody = mapOn
+    ? '<div id="today-route-map-slot" class="today-route-map-slot" aria-label="오늘 동선 Google 지도"></div>'
+    : (svg ? `<div class="route-svg">${svg}</div>` : '<div class="empty-state">좌표가 있는 장소가 없어 동선 미리보기를 그릴 수 없어요.</div>');
+  const footHint = mapOn
+    ? 'Google Maps 한국어 지도에 오늘 장소 번호 핀과 동선을 그렸어요 — 핀을 누르면 정보창이 열립니다.'
+    : '지금은 Google 지도를 불러오지 못해 오프라인 동선 프리뷰(SVG)로 표시해요 — 연결되면 실제 지도로 바뀝니다.';
   return `<section class="glass-card route-card" aria-label="동선 지도 미리보기">
     <div class="gc-head">
       <div class="gc-head-main">
-        <div class="gc-title">Day ${m.day.dayNum} 동선 지도</div>
+        <div class="gc-title">Day ${m.day.dayNum} 동선 지도 <span class="pill ${mapOn ? 'pill-blue' : 'pill-muted'}">${mapOn ? 'Google 지도' : '오프라인 프리뷰'}</span></div>
         <div class="gc-sub">${esc(distBits.join(' · '))}</div>
       </div>
       <div class="route-cats" aria-label="카테고리 범례">${cats.map((c) => `<span class="route-cat-chip"><span class="cat-dot" style="background:${CATS[c].color}"></span>${CATS[c].icon} ${esc(CATS[c].label)}</span>`).join('')}</div>
     </div>
-    <div class="route-preview">
-      ${svg ? `<div class="route-svg">${svg}</div>` : '<div class="empty-state">좌표가 있는 장소가 없어 동선 미리보기를 그릴 수 없어요.</div>'}
+    <div class="route-preview${mapOn ? ' is-map' : ''}">
+      ${previewBody}
       ${nextLegHtml}
     </div>
     <div class="route-foot">
-      <span class="hint">지도 API 를 부르지 않는 SVG 미리보기예요 — 실제 Google 지도·장소 검색은 「일정」 탭에서 열립니다.</span>
+      <span class="hint">${esc(footHint)}</span>
       <button class="btn btn-sm btn-primary" data-action="go-day" data-day="${m.day.id}">🗺 지도 열기</button>
     </div>
   </section>`;
+}
+
+// ---------- v1.9.1: 환율 보기 통화 선택 도우미 ----------
+
+/** 환율 보기 통화 선택지 — 기준 통화 KRW 제외 14종 */
+function rateCurrencyChoices() {
+  return CURRENCIES.filter((c) => c !== 'KRW');
+}
+
+/** 환율 보기 통화 <select> (오늘 타일 · 가계부 공용) — data-change="set-rate-cur" */
+function renderRateCurrencySelect(id = '') {
+  const cur = ui.rateCur;
+  return `<select class="select select-sm rate-cur-select"${id ? ` id="${esc(id)}"` : ''} data-change="set-rate-cur" aria-label="환율 보기 통화 선택" title="환율을 볼 통화를 고르세요">${rateCurrencyChoices().map((c) => `<option value="${c}"${c === cur ? ' selected' : ''}>${CURRENCY_SYMBOL[c] || ''} ${c}</option>`).join('')}</select>`;
+}
+
+/** 선택한 통화 환율의 출처 문구 */
+function rateSourceText(r) {
+  if (!r || !Number.isFinite(Number(r.toKRW))) return '환율 미입력 — 가계부에서 입력하거나 「최신 환율 불러오기」';
+  if (isAutoRateSource(r.source)) return '자동 조회';
+  if (isSampleRateSource(r.source)) return '예시값 — 확인 필요';
+  return r.source || '수동';
+}
+
+/** 간편 환산 결과 문구 — 선택 통화 환율(js/rates.js convertToKRW)을 실제로 적용해 계산 */
+function rateConvertText(cur, rate) {
+  const raw = String(ui.rateAmount == null ? '' : ui.rateAmount).trim();
+  if (!raw) return `금액을 넣으면 원화로 바꿔요 — 1 ${cur} = ? KRW × 금액`;
+  const krw = rate && Number.isFinite(Number(rate.toKRW)) ? convertToKRW(raw, rate.toKRW) : null;
+  if (krw == null) return '숫자를 넣거나 통화 환율을 먼저 입력해 주세요.';
+  return `${Number(raw).toLocaleString('ko-KR')} ${cur} = ${krw.toLocaleString('ko-KR')}원`;
+}
+
+/** 입력 중 재렌더 없이 간편 환산 결과 문구만 갱신 (포커스 유지) */
+function syncRateConvertResults() {
+  if (typeof document === 'undefined') return;
+  const cur = ui.rateCur;
+  const text = rateConvertText(cur, store.getRate(cur));
+  document.querySelectorAll('[data-rate-result]').forEach((el) => { el.textContent = text; });
 }
 
 /** 현지 날씨 · 환율 · 항공 4-타일 카드 (항공편이 없으면 항공 타일은 숨김) */
@@ -947,11 +1009,21 @@ function renderDashTiles(m, wInfo) {
     </div>`;
   }
 
-  const rateRows = ['IDR', 'USD'].map((cur) => ({ cur, r: store.getRate(cur) })).filter((x) => x.r && Number.isFinite(Number(x.r.toKRW)));
-  const rateHtml = rateRows.length ? `<button class="glass-tile rate-tile" data-action="nav-view" data-view="budget" title="가계부에서 환율 자세히 보기">
-      <div class="wt-head"><span class="wt-label">환율 · IDR/KRW</span><span class="wt-icon" aria-hidden="true">💱</span></div>
-      ${rateRows.map(({ cur, r }) => `<div class="wt-val">1 ${esc(cur)} = ${esc(String(r.toKRW))}원</div><div class="wt-sub">${cur === 'IDR' ? `${esc(r.asOf || '기준일 없음')} · ${esc(isAutoRateSource(r.source) ? '자동 조회' : isSampleRateSource(r.source) ? '예시값 — 확인 필요' : (r.source || '수동'))}` : esc(r.asOf || '')}</div>`).join('')}
-    </button>` : '';
+  const cur = ui.rateCur;
+  const rate = store.getRate(cur);
+  const rateVal = rate && Number.isFinite(Number(rate.toKRW)) ? Number(rate.toKRW) : null;
+  const rateHtml = `<div class="glass-tile rate-tile" data-rate-selected="${esc(cur)}">
+      <div class="wt-head"><span class="wt-label">환율 보기 · ${esc(cur)}/KRW</span><span class="wt-icon" aria-hidden="true">💱</span></div>
+      ${renderRateCurrencySelect('today-rate-cur')}
+      ${rateVal != null
+    ? `<div class="wt-val">1 ${esc(cur)} = ${esc(String(rateVal))}원</div><div class="wt-sub">${esc(rate.asOf || '기준일 없음')} · ${esc(rateSourceText(rate))}</div>`
+    : `<div class="wt-sub">${esc(rateSourceText(rate))}</div>`}
+      <div class="rate-calc">
+        <input class="input input-sm" id="today-rate-amount" type="number" inputmode="decimal" min="0" step="any" data-rate-amount placeholder="${esc(cur)} 금액 → 원" value="${esc(ui.rateAmount || '')}" aria-label="환율 간편 환산 금액">
+        <div class="wt-sub rate-calc-result" data-rate-result>${esc(rateConvertText(cur, rate))}</div>
+      </div>
+      <button class="btn btn-sm btn-ghost rate-more" data-action="nav-view" data-view="budget">가계부 환율표 · 불러오기 →</button>
+    </div>`;
 
   const flightEntries = [];
   for (const d of store.getDays()) {
@@ -1030,6 +1102,49 @@ function renderDashBookingCard() {
     <div class="gc-head"><div class="gc-head-main"><div class="gc-title">예약 · 바우처 상태</div><div class="gc-sub">전체 일정 기준</div></div></div>
     <div class="booking-chips">${chips.length ? chips.join('') : '<span class="hint">아직 기록된 예약 상태·바우처가 없어요.</span>'}</div>
     <div class="route-foot"><span class="hint">예약번호는 이 기기에만 저장</span><button class="btn btn-sm" data-action="nav-view" data-view="check">바우처 보관함 →</button></div>
+  </section>`;
+}
+
+/** v1.9.1: 다음 날 미리보기 카드 — 데스크톱 3열 우측 열 하단 빈칸. 다음 일차 장소 미리보기 + 이동 요약 */
+function renderDashNextDayCard(m) {
+  const days = store.getDays();
+  const idx = days.findIndex((d) => d.id === m.day.id);
+  const nextDay = idx >= 0 ? days[idx + 1] : null;
+  if (!nextDay) {
+    return `<section class="glass-card nextday-card" aria-label="다음 날 미리보기">
+    <div class="gc-head"><div class="gc-head-main"><div class="gc-title">다음 날 미리보기</div><div class="gc-sub">Day ${m.day.dayNum} 다음 일차</div></div></div>
+    <div class="empty-state">마지막 일차예요 — 다음 날 일정이 없습니다.</div>
+  </section>`;
+  }
+  const ctx = adoptedContext(nextDay);
+  const summary = buildNextDaySummary(ctx.rows, { limit: 4 });
+  const travelBits = [];
+  if (summary.travel.knownMeters) travelBits.push(`이동 ${formatDistance(summary.travel.meters)}`);
+  if (summary.travel.knownMinutes) travelBits.push(`이동 시간 ${formatDuration(summary.travel.minutes)}`);
+  const head = `<div class="gc-head">
+      <div class="gc-head-main">
+        <div class="gc-title">다음 날 미리보기 · <span class="gc-day">Day ${nextDay.dayNum}</span></div>
+        <div class="gc-sub">${esc(formatDateKo(nextDay.date))}${nextDay.label ? ` · ${esc(nextDay.label)}` : ''}</div>
+      </div>
+      <button class="btn btn-sm btn-ghost" data-action="go-day" data-day="${nextDay.id}">일정 보기 →</button>
+    </div>`;
+  if (!summary.count) {
+    return `<section class="glass-card nextday-card" aria-label="다음 날 미리보기">${head}<div class="empty-state">Day ${nextDay.dayNum}은 아직 입력되지 않았어요.</div></section>`;
+  }
+  const items = summary.stops.map((s) => {
+    const cat = CATS[s.cat] || CATS.etc;
+    const timeText = s.startMin != null ? formatTime(s.startMin) : '시각 미정';
+    return `<li class="nd-item">
+        <span class="nd-num" style="background:${cat.color}">${s.number}</span>
+        <span class="nd-main"><span class="nd-title">${esc(s.title)}</span><span class="nd-sub">${esc(timeText)} · ${esc(cat.label)}${s.fixed ? ' · 🔒 고정' : ''}</span></span>
+      </li>`;
+  }).join('');
+  const footText = travelBits.length ? `장소 ${summary.count}곳 · ${travelBits.join(' · ')}` : `장소 ${summary.count}곳`;
+  return `<section class="glass-card nextday-card" aria-label="다음 날 미리보기">
+    ${head}
+    <ol class="nd-list">${items}</ol>
+    ${summary.more ? `<div class="hint nd-more">외 ${summary.more}곳 더 있어요</div>` : ''}
+    <div class="route-foot"><span class="hint">${esc(footText)}</span></div>
   </section>`;
 }
 
@@ -1756,6 +1871,7 @@ function afterRenderPlan() {
   };
 
   if (!GMapApi.isGoogleMapMountedOn(canvas)) {
+    releaseOtherMapTargets(canvas); // v1.9.1: 오늘 탭 동선 지도 등 다른 캔버스에 붙었던 지도 정리
     const ok = GMapApi.mountGoogleMap(canvas, cbs);
     if (!ok) {
       // API 는 로드됐지만 지도 생성에 실패 — 원인을 함께 보여 주고 오프라인 순서도로 전환한다
@@ -1802,6 +1918,103 @@ function afterRenderPlan() {
     fit: needFit, fitKey,
   });
   if (!searchInfo && !poiInfo) lastMapFitKey = fitKey;
+}
+
+// ---------- v1.9.1: 오늘 탭 동선 지도 (Google Maps) · 탭 전환 시 정리 ----------
+
+/**
+ * 다른 캔버스(일정 탭 지도 · 모바일 오버레이 · 오늘 탭 동선 지도)에 붙어 있는 지도를 정리한다.
+ * gmaps 는 지도 인스턴스가 하나뿐이라 새 캔버스에 마운트하기 전에 이전 캔버스를 비워 충돌·잔상이 남지 않게 한다.
+ */
+function releaseOtherMapTargets(nextCanvas) {
+  const mounted = typeof GMapApi.getGoogleMapMountedElement === 'function' ? GMapApi.getGoogleMapMountedElement() : null;
+  if (mounted && mounted !== nextCanvas) {
+    GMapApi.destroyGoogleMap();
+    try { mounted.innerHTML = ''; } catch (e) { /* ignore */ }
+  }
+  if (mapCanvasEl && mapCanvasEl !== nextCanvas && mapCanvasEl.innerHTML) { try { mapCanvasEl.innerHTML = ''; } catch (e) { /* ignore */ } }
+  if (todayMapCanvasEl && todayMapCanvasEl !== nextCanvas && todayMapCanvasEl.innerHTML) { try { todayMapCanvasEl.innerHTML = ''; } catch (e) { /* ignore */ } }
+  const mmCanvas = typeof document !== 'undefined' ? document.getElementById('mm-map-canvas') : null;
+  if (mmCanvas && mmCanvas !== nextCanvas && mmCanvas.innerHTML) mmCanvas.innerHTML = '';
+  lastMapFitKey = '';
+  lastTodayMapFitKey = '';
+  lastTodayMapSig = '';
+}
+
+/** 오늘 탭 동선 지도 캔버스 (재사용 — 재렌더마다 지도를 새로 만들지 않는다) */
+function ensureTodayMapCanvasEl() {
+  if (!todayMapCanvasEl) {
+    todayMapCanvasEl = document.createElement('div');
+    todayMapCanvasEl.id = 'today-route-map-canvas';
+    todayMapCanvasEl.className = 'today-route-map';
+  }
+  return todayMapCanvasEl;
+}
+
+/** 오늘 탭 동선 지도가 떠 있으면 정리한다 (다른 탭 이동 · 오프라인 폴백 · 일차 없음) */
+function cleanupTodayRouteMap() {
+  if (!todayMapCanvasEl) { lastTodayMapFitKey = ''; return; }
+  if (GMapApi.isGoogleMapMountedOn(todayMapCanvasEl)) {
+    GMapApi.destroyGoogleMap();
+    try { todayMapCanvasEl.innerHTML = ''; } catch (e) { /* ignore */ }
+  }
+  if (todayMapCanvasEl.parentNode) todayMapCanvasEl.parentNode.removeChild(todayMapCanvasEl);
+  lastTodayMapFitKey = '';
+  lastTodayMapSig = '';
+}
+
+/**
+ * 오늘 탭 동선 지도 — Google Maps 가 활성일 때만 오늘 일차의 번호 핀·동선을 실제 지도에 그린다.
+ * Google Maps 가 없거나 오프라인이면 호출되지 않고(또는 정리되고), 카드에는 SVG 프리뷰가 남는다.
+ */
+function afterRenderToday() {
+  const slot = document.getElementById('today-route-map-slot');
+  if (!slot || !hasGoogleMapActive()) { cleanupTodayRouteMap(); return; }
+  const m = computeTodayModel();
+  if (!m.day || !m.rows || !m.rows.length) { cleanupTodayRouteMap(); return; }
+  const ctx = adoptedContext(m.day);
+  const canvas = ensureTodayMapCanvasEl();
+  if (slot.firstChild !== canvas) { slot.innerHTML = ''; slot.appendChild(canvas); }
+  if (!GMapApi.isGoogleMapMountedOn(canvas)) {
+    releaseOtherMapTargets(canvas);
+    const ok = GMapApi.mountGoogleMap(canvas, {
+      // 오늘 탭은 핀 클릭 시 gmaps 가 여는 InfoWindow(상세 보기 · 구글 지도 열기)만 쓴다
+      onMarkerSelect: () => {},
+      onMapClick: () => {},
+    });
+    if (!ok) {
+      // 지도 생성 실패 — 원인을 함께 보여 주고 오늘 카드는 SVG 프리뷰로 폴백한다
+      const detail = scrubKeyFromText(GMapApi.getLastMountError ? GMapApi.getLastMountError() : '');
+      ui.mapEngine = {
+        active: 'google', status: 'error',
+        error: detail ? `${MAP_MOUNT_FALLBACK_MESSAGE} (원인: ${detail})` : MAP_MOUNT_FALLBACK_MESSAGE,
+        code: 'mount-error',
+      };
+      GMapApi.destroyGoogleMap();
+      try { canvas.innerHTML = ''; } catch (e) { /* ignore */ }
+      if (canvas.parentNode) canvas.parentNode.removeChild(canvas);
+      lastTodayMapFitKey = '';
+      toast(ui.mapEngine.error, 'danger', 5000);
+      scheduleRender();
+      return;
+    }
+    lastTodayMapFitKey = '';
+    lastTodayMapSig = '';
+  }
+  const data = MapApi.buildDayMapData(store, ctx.day.id, ctx.variant.id, ctx.rows, null);
+  const sig = [
+    ctx.day.id, ctx.variant.id, ui.mapVersion,
+    ctx.rows.map((r) => `${r.number}:${r.stop.id}:${r.stop.title}:${r.stop.cat}:${r.plannedStartMin != null ? r.plannedStartMin : ''}:${r.stop.fixed ? 1 : 0}`).join(','),
+    data.lines.length,
+  ].join('|');
+  if (sig === lastTodayMapSig) return; // 같은 데이터면 다시 그리지 않는다 (30초 시계 렌더·토스트 재렌더 대비)
+  const fitKey = `today|${ctx.day.id}|${ctx.variant.id}|${ui.mapVersion}`;
+  const needFit = fitKey !== lastTodayMapFitKey;
+  // 오늘 탭 지도는 보기용 — POI 클릭으로 상세 시트가 열리지 않게 한다 (일정 탭이 다시 켠다)
+  GMapApi.setGoogleMapPoiClickEnabled(false);
+  GMapApi.renderGoogleMapItems({ markers: data.markers, lines: data.lines, fit: needFit, fitKey });
+  lastTodayMapFitKey = fitKey;
+  lastTodayMapSig = sig;
 }
 
 // ---------- v1.8.0: 플로팅 검색 — 포커스·드롭다운·최근 검색·카테고리 칩 ----------
@@ -2565,9 +2778,20 @@ function renderBudgetView() {
   </div>`);
 
   // 환율
+  const pickedCur = ui.rateCur;
+  const pickedRate = store.getRate(pickedCur);
+  const pickedVal = pickedRate && Number.isFinite(Number(pickedRate.toKRW)) ? Number(pickedRate.toKRW) : null;
   parts.push(`<div class="panel">
     <div class="panel-title">💱 통화 환율 <span class="pill ${ratePillCls}" data-rate-status="${esc(rateStatus.kind)}">${esc(rateStatus.label)}</span></div>
     <div class="panel-sub">적용 환율은 지출을 저장할 때 함께 스냅샷으로 박힙니다. 나중에 환율을 바꾸거나 「최신 환율 불러오기」로 갱신해도 이미 저장한 지출의 원화 환산은 바뀌지 않아요.</div>
+    <div class="rate-picker" aria-label="환율 보기 통화 선택">
+      <label class="hint" for="rate-view-cur">환율 보기 통화</label>
+      ${renderRateCurrencySelect('rate-view-cur')}
+      <span class="rate-picker-val">${pickedVal != null ? `1 ${esc(pickedCur)} = ${esc(String(pickedVal))}원` : '환율 미입력'}</span>
+      <input class="input input-sm rate-picker-amt" id="budget-rate-amount" type="number" inputmode="decimal" min="0" step="any" data-rate-amount placeholder="${esc(pickedCur)} 금액" value="${esc(ui.rateAmount || '')}" aria-label="환율 간편 환산 금액">
+      <span class="hint rate-calc-result" data-rate-result>${esc(rateConvertText(pickedCur, pickedRate))}</span>
+    </div>
+    <div class="hint mb-8">고른 통화는 아래 환율표에서 강조되고 「지출 추가」의 통화·적용 환율에도 바로 들어갑니다.</div>
     <div class="flex gap-8 flex-wrap items-center mb-8">
       <button class="btn btn-primary" data-action="rates-fetch" title="무료·키 없는 환율 API(Frankfurter → ExchangeRate-API 보충)에서 최신 환율을 불러옵니다">🌐 최신 환율 불러오기</button>
       <span class="hint">${rateStatus.missingCount ? `미입력 ${rateStatus.missingCount}개 — 불러오기로 채우거나 직접 입력하세요.` : (rateStatus.sampleCount ? `예시값 ${rateStatus.sampleCount}개가 남아 있어요.` : '모두 자동 조회 또는 수동 입력값입니다.')}</span>
@@ -2577,7 +2801,7 @@ function renderBudgetView() {
     const r = rates.find((x) => x.cur === cur) || { cur, toKRW: cur === 'KRW' ? 1 : '', asOf: '', source: '' };
     const srcLabel = cur === 'KRW' ? RATE_SOURCE_BASE : (r.source || '미입력');
     const srcCls = isSampleRateSource(r.source) ? 'hint rb-src is-sample' : (isAutoRateSource(r.source) ? 'hint rb-src is-auto' : 'hint rb-src');
-    return `<div class="rate-box">
+    return `<div class="rate-box${cur === pickedCur ? ' is-selected' : ''}" data-rate-box="${esc(cur)}">
           <div class="rb-cur">${CURRENCY_SYMBOL[cur] || ''} ${cur}</div>
           <label class="hint">1 ${cur} = ? KRW</label>
           <input class="input input-sm mt-4" type="number" step="any" min="0" data-rate-cur="${cur}" value="${cur === 'KRW' ? 1 : (r.toKRW ?? '')}" ${cur === 'KRW' ? 'readonly' : ''}>
@@ -2593,18 +2817,18 @@ function renderBudgetView() {
     </div>
   </div>`);
 
-  // 지출 추가
+  // 지출 추가 — v1.9.1: 기본 통화·적용 환율은 환율 보기에서 고른 통화(ui.rateCur)의 환율을 바로 쓴다
   parts.push(`<div class="panel">
     <div class="panel-title">＋ 지출 추가</div>
     <div class="expense-form">
       <div class="field"><label>날짜</label><input class="input" type="date" id="ex-date" value="${esc(trip.startDate || '')}"></div>
       <div class="field"><label>분류</label><select class="select" id="ex-category">${EXPENSE_CATS.map((c) => `<option value="${esc(c)}">${esc(c)}</option>`).join('')}</select></div>
       <div class="field span-2"><label>항목</label><input class="input" id="ex-title" placeholder="예: 저녁 식사" maxlength="80"></div>
-      <div class="field"><label>통화</label><select class="select" id="ex-currency" data-change="ex-currency">${CURRENCIES.map((c) => `<option value="${c}">${c}</option>`).join('')}</select></div>
+      <div class="field"><label>통화</label><select class="select" id="ex-currency" data-change="ex-currency">${CURRENCIES.map((c) => `<option value="${c}"${c === pickedCur ? ' selected' : ''}>${c}</option>`).join('')}</select></div>
       <div class="field"><label>금액</label><input class="input" type="number" id="ex-amount" min="0" step="any" placeholder="0"></div>
       <div class="field"><label>결제한 사람</label><select class="select" id="ex-payer">${members.map((m) => `<option value="${esc(m.personId)}"${m.personId === ui.me ? ' selected' : ''}>${esc(m.label)}</option>`).join('')}</select></div>
-      <div class="field"><label>적용 환율 (1 통화 = ? KRW)</label><input class="input" type="number" id="ex-rate" step="any" min="0" value="${esc(String(store.getRate('KRW')?.toKRW ?? 1))}"></div>
-      <div class="field"><label>환율 기준일</label><input class="input" type="date" id="ex-rate-date" value="${esc(store.getRate('IDR')?.asOf || trip.startDate || '')}"></div>
+      <div class="field"><label>적용 환율 (1 통화 = ? KRW)</label><input class="input" type="number" id="ex-rate" step="any" min="0" value="${esc(pickedVal != null ? String(pickedVal) : '')}"></div>
+      <div class="field"><label>환율 기준일</label><input class="input" type="date" id="ex-rate-date" value="${esc((pickedRate && pickedRate.asOf) || trip.startDate || '')}"></div>
       <div class="field"><label>반올림 규칙</label><input class="input" id="ex-rounding" value="${esc(DEFAULT_ROUNDING_RULE)}" readonly></div>
       <div class="field span-2">
         <label>참여자와 분담 가중치 (체크한 사람만 분담 · 기본 1:1:1:1)</label>
@@ -2669,7 +2893,7 @@ function renderShareView() {
   parts.push(`
     <div class="panel theme-panel" id="theme-settings">
       <div class="panel-title">🎨 화면 테마</div>
-      <div class="panel-sub">다크 글래스(기본)와 클래식 라이트(v1.8.1 톤)를 바로 전환합니다. 선택은 이 기기에 저장되고 새로고침해도 유지됩니다. 지도(Google Maps)도 다크 글래스에서는 어두운 스타일로 바뀝니다.</div>
+      <div class="panel-sub">다크 글래스(기본)와 클래식 라이트(v1.8.1 톤)를 바로 전환합니다. 선택은 이 기기에 저장되고 새로고침해도 유지됩니다. 지도(Google Maps)는 두 테마 모두 클래식 지도 타일/스타일을 그대로 써서 한글 지명·범례가 또렷하게 보입니다.</div>
       <div class="segmented skin-segmented" role="group" aria-label="화면 테마 선택">
         <button class="seg-btn${glassOn ? ' is-active' : ''}" data-action="set-skin" data-skin="glass" aria-pressed="${glassOn}">🌙 다크 글래스</button>
         <button class="seg-btn${!glassOn ? ' is-active' : ''}" data-action="set-skin" data-skin="classic" aria-pressed="${!glassOn}">☀️ 클래식 라이트</button>
@@ -4976,6 +5200,12 @@ const changeHandlers = {
     if (rateEl) rateEl.value = cur === 'KRW' ? '1' : String(rate?.toKRW ?? '');
     if (dateEl && rate?.asOf) dateEl.value = rate.asOf;
   },
+  // v1.9.1: 환율 보기 통화 선택 — 고른 통화의 환율을 오늘 타일·가계부 강조·간편 환산·지출 추가 폼에 적용
+  'set-rate-cur': (el) => {
+    const cur = String(el.value || '');
+    if (CURRENCIES.includes(cur) && cur !== 'KRW') ui.rateCur = cur;
+    saveUI();
+  },
   'set-export-opt': (el) => {
     const opt = el.dataset.opt;
     ui.exportOpts = { ...ui.exportOpts, [opt]: el.checked };
@@ -5141,6 +5371,12 @@ function onInput(e) {
     if (k === 'aiText') ui.aiText = bindEl.value;
     else if (k === 'importText') ui.importText = bindEl.value;
     else if (k === 'searchQuery') { ui.search.query = bindEl.value; syncSearchDropdownTyping(); }
+  }
+  // v1.9.1: 환율 간편 환산 금액 입력 — 재렌더 없이 결과 문구만 갱신 (입력 중 포커스 유지)
+  const rateAmtEl = e.target.closest ? e.target.closest('[data-rate-amount]') : null;
+  if (rateAmtEl) {
+    ui.rateAmount = rateAmtEl.value;
+    syncRateConvertResults();
   }
 }
 

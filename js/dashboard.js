@@ -6,6 +6,7 @@
 // · buildChecklistProgress / rankCandidates / buildBookingSummary — 하단 컴팩트 카드
 // · extractFlights — 일정(장소) 제목에서 항공편(BX569 등) 찾기 (없으면 [])
 // · buildRoutePreviewSvg — 좌표를 배경 없는 다크 동선 프리뷰 SVG로 그림 (지도 API 호출 없음)
+// · buildNextDaySummary — v1.9.1 다음 날 미리보기 카드(장소 수·첫 장소·이동 합계·상위 목록)
 // · buildProgressRing / ringGeometry — 원형 진행 링
 
 import { CATS, EXPENSE_CATS } from './schema.js';
@@ -262,4 +263,30 @@ export function buildRoutePreviewSvg(rows = [], { width = 560, height = 250, pad
   }
   pieces.push('</svg>');
   return pieces.join('');
+}
+
+// ---------- v1.9.1: 다음 날 미리보기 ----------
+
+/**
+ * 다음 일차의 미리보기 요약 — computeItinerary 결과(rows)를 받아 장소 수·이동 합계·상위 목록을 돌려준다.
+ * rows 가 비면 count 0 · stops [] · more 0.
+ */
+export function buildNextDaySummary(rows = [], { limit = 4 } = {}) {
+  const list = Array.isArray(rows) ? rows : [];
+  const travel = travelTotals(list);
+  const stops = [];
+  for (const r of list) {
+    const s = (r && r.stop) || null;
+    if (!s) continue;
+    stops.push({
+      number: r.number || stops.length + 1,
+      id: s.id || '',
+      title: s.title || '',
+      cat: s.cat || 'etc',
+      startMin: r.plannedStartMin != null ? r.plannedStartMin : null,
+      fixed: !!s.fixed,
+    });
+  }
+  const lim = Math.max(0, Number(limit) || 4);
+  return { count: stops.length, travel, stops: stops.slice(0, lim), more: Math.max(0, stops.length - lim) };
 }
