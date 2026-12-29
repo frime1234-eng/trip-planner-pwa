@@ -188,6 +188,7 @@ export function buildPrintHTML(store, opts = {}) {
 
 function companionSourceLabel(leg) {
   if (!leg || !leg.source) return '';
+  if (leg.mode === 'flight') return '항공 · 직접 입력';
   if (leg.source === 'google-directions') return 'Google 길찾기';
   if (leg.source === 'osrm-driving') return '차량 경로(OSRM)';
   if (leg.source === 'straight-walk') return '직선 추정';
@@ -216,6 +217,7 @@ function companionDiagramForDay(day, rows) {
       travelText: r.travelUnknown ? '이동시간 미확인' : (r.travelMin === 0 ? '이동 없음' : formatDuration(r.travelMin)),
       modeLabel: modeInfo.label,
       solid: r.leg && (r.leg.source === 'google-directions' || r.leg.source === 'osrm-driving') && Array.isArray(r.leg.geometry) && r.leg.geometry.length > 1,
+      flight: r.leg?.mode === 'flight',
     };
   }).filter(Boolean);
   return buildOrderDiagram({ stops, legs, title: `Day ${day.dayNum} 오프라인 순서도` });
@@ -312,7 +314,7 @@ export function buildCompanionHtml(store, { generatedAt = new Date() } = {}) {
       const hasCoord = Number.isFinite(s.lat) && Number.isFinite(s.lng);
       const mapUrl = hasCoord ? googleMapsSearchUrl(s.lat, s.lng, s.title) : (s.address ? googleMapsSearchUrl(null, null, `${s.title} ${s.address}`) : '');
       let dirUrl = '';
-      if (hasCoord) {
+      if (hasCoord && r.leg?.mode !== 'flight') {
         const prev = i > 0 ? rows[i - 1].stop : null;
         const from = prev && Number.isFinite(prev.lat) && Number.isFinite(prev.lng) ? { lat: prev.lat, lng: prev.lng } : null;
         dirUrl = googleMapsDirectionsUrl({ lat: s.lat, lng: s.lng, address: s.address, title: s.title }, from, travelModeForLegMode(r.leg?.mode || 'car'));

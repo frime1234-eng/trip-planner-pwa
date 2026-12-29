@@ -14,7 +14,7 @@
 //  · APP_SHELL 에 나열된 이 앱의 정적 파일만 캐시에 쓴다(그 밖의 같은 출처 응답은 캐시하지 않음).
 //    → 게이트 우회용 가짜 응답이나 입력값이 Cache Storage 에 남지 않는다.
 
-const CACHE_VERSION = 'v1.9.1';
+const CACHE_VERSION = 'v1.9.2';
 const CACHE_NAME = `trip-planner-shell-${CACHE_VERSION}`;
 
 const APP_SHELL = [

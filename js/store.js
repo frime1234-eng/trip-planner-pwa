@@ -1172,7 +1172,8 @@ export class TripStore {
           if (!t) break;
           const leg = this.getLeg(prevStop.id, t.id);
           if (!legDurationUsable(leg, leg?.mode || 'car')) { stoppedAt = t.title || t.id; break; }
-          const travel = Number(leg.durationMin) || 0;
+          // v1.9.2: 항공 구간은 비행시간이 앞의 항공 일정(출발~도착) 안에 들어 있어 다시 더하지 않는다
+          const travel = leg?.mode === 'flight' ? 0 : (Number(leg.durationMin) || 0);
           const buffer = Number(prevStop.bufferMin) || 0;
           const arrive = prevEnd + travel + buffer;
           if (t.fixed) {

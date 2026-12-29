@@ -29,6 +29,8 @@ export function collectRoutePairs(stops = [], legLookup = () => null) {
     const to = list[i];
     const leg = typeof legLookup === 'function' ? legLookup(from.id, to.id) : null;
     const mode = (leg && leg.mode) || 'car';
+    // v1.9.2: 항공 구간은 도로 길찾기 대상이 아니다 — 일괄 조회에서 제외한다
+    if (mode === 'flight') continue;
     pairs.push({
       fromId: from.id, toId: to.id,
       fromTitle: from.title || from.id, toTitle: to.title || to.id,
@@ -216,7 +218,8 @@ export function planStartTimes(rows, { defaultDurationMin = DEFAULT_STAY_MIN } =
       out.warnings.push(`이동시간 미확인 구간(${prevStop.title || prevStop.id} → ${s.title || s.id})이 있어 여기부터는 계산하지 않았어요. 구간 이동시간을 먼저 조회·입력해 주세요.`);
       break;
     }
-    const travel = Number(row.travelMin) || 0;
+    // v1.9.2: 항공 구간은 비행시간이 앞의 항공 일정(출발~도착) 안에 들어 있어 다시 더하지 않는다
+    const travel = row.leg && row.leg.mode === 'flight' ? 0 : (Number(row.travelMin) || 0);
     const buffer = Number(prevStop.bufferMin) || 0;
     const arrive = cursorEnd + travel + buffer;
 

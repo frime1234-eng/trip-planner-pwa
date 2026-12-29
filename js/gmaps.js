@@ -1446,7 +1446,7 @@ export function renderGoogleMapItems({ markers = [], lines = [], previewPin = nu
 
   const bounds = [];
 
-  // 순서 동선(Polyline) — 실선 = OSRM 도로 경로, 점선 = 직선 연결
+  // 순서 동선(Polyline) — 실선 = OSRM 도로 경로, 점선 = 직선 연결, v1.9.2 항공 = 하늘색 점선(대권)
   for (const ln of lines) {
     if (!ln.points || ln.points.length < 2) continue;
     const path = ln.points.map(([lat, lng]) => ({ lat: Number(lat), lng: Number(lng) }));
@@ -1458,7 +1458,15 @@ export function renderGoogleMapItems({ markers = [], lines = [], previewPin = nu
       strokeOpacity: ln.solid ? 0.85 : 0.75,
       strokeWeight: ln.solid ? 4 : 2,
     };
-    if (!ln.solid) {
+    if (ln.flight) {
+      // v1.9.2: 항공 구간 — 실선 없이(strokeOpacity 0) 하늘색 점선 아이콘 반복(#38bdf8 / #0284c7)
+      opts.strokeOpacity = 0;
+      opts.strokeWeight = 2;
+      opts.icons = [
+        { icon: { path: 'M 0,-1 0,1', strokeOpacity: 0.95, strokeColor: '#0284c7', scale: 4 }, offset: '0', repeat: '14px' },
+        { icon: { path: 'M 0,-1 0,1', strokeOpacity: 0.95, strokeColor: '#38bdf8', scale: 2 }, offset: '0', repeat: '14px' },
+      ];
+    } else if (!ln.solid) {
       // Google Maps 점선 패턴
       opts.strokeOpacity = 0;
       opts.icons = [{

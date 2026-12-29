@@ -301,7 +301,10 @@ export function computeItinerary(stops, legLookup = () => null) {
     let arriveFromPrevMin = null;
     if (prev) {
       if (prev.startMin != null && !travelUnknown) {
-        arriveFromPrevMin = prev.startMin + effectiveDurationMin(prev.stop) + travelMin + bufferBefore;
+        // v1.9.2: 항공 구간(flight) — 비행시간은 앞의 항공 일정(출발~도착) 안에 이미 들어 있으므로
+        //   앞 일정 종료 → 이 장소 도착 예상에는 비행시간을 다시 더하지 않는다(탑승 전 여유만 비교).
+        const travelForArrive = leg && leg.mode === 'flight' ? 0 : travelMin;
+        arriveFromPrevMin = prev.startMin + effectiveDurationMin(prev.stop) + travelForArrive + bufferBefore;
       }
     }
 
@@ -347,6 +350,8 @@ export function computeItinerary(stops, legLookup = () => null) {
       leg,
       travelMin,
       travelUnknown,
+      // 항공 구간 행: 비행기 출발 시각(앞 항공 일정의 시작 시각) — depart-by 표시에 쓴다
+      flightDepartMin: prev && leg && leg.mode === 'flight' ? (prev.plannedStartMin ?? prev.startMin) : null,
       bufferBefore,
       straightM,
       plannedStartMin,
@@ -388,6 +393,10 @@ export function departByForRow(row) {
   if (row.index === 0) {
     return { departMin: row.plannedStartMin ?? null, unknown: row.plannedStartMin == null, firstStop: true };
   }
+  // v1.9.2: 항공 구간 행은 '도착' 시각이 행의 시작 시각 — 출발 시각은 앞 항공 일정의 시작 시각
+  if (row.leg && row.leg.mode === 'flight' && row.flightDepartMin != null) {
+    return { departMin: row.flightDepartMin, unknown: false, flight: true, arriveMin: row.plannedStartMin };
+  }
   // 여유(buffer)는 앞 장소의 bufferMin (도착 예상 계산과 같은 기준)
   const bufferMin = row.bufferBefore != null ? row.bufferBefore : (Number(row.stop.bufferMin) || 0);
   return computeDepartBy(row.plannedStartMin, row.travelMin, bufferMin);
@@ -395,11 +404,12 @@ export function departByForRow(row) {
 
 // ---------- 이동수단 · 경로 조회 결과 사용 가능 판정 ----------
 
-/** 이동수단 → 길찾기 조회 모드 (driving / walking / transit) */
+/** 이동수단 → 길찾기 조회 모드 (driving / walking / transit). 항공(flight)은 도로 길찾기를 조회하지 않는다. */
 export function travelModeForLegMode(mode) {
   const m = mode || 'car';
   if (m === 'walk') return 'walking';
   if (m === 'transit') return 'transit';
+  if (m === 'flight') return 'flight';
   return 'driving';
 }
 
@@ -420,6 +430,8 @@ export function legDurationUsable(leg, mode) {
   const src = leg.source || 'manual';
   if (src === 'osrm-driving' && m !== 'car') return false;
   if (src === 'straight-walk' && m !== 'walk') return false;
+  // v1.9.2: 항공은 직접 입력(manual)만 인정 — 도로 길찾기·OSRM·도보 추정 값을 재사용하지 않는다
+  if (m === 'flight') return src === 'manual';
   if (src === 'google-directions' && leg.travelMode && leg.travelMode !== travelModeForLegMode(m)) return false;
   return true;
 }

@@ -237,7 +237,9 @@ export function buildOrderDiagram({ stops = [], legs = [], title = '' }) {
     if (i < stops.length - 1) {
       const leg = byFrom.get(s.number);
       const dashed = leg && !leg.solid;
-      svg += `<line class="tp-diagram-line${dashed ? ' is-dashed' : ''}" x1="${cx}" y1="${cy + 16}" x2="${cx}" y2="${cy + rowH - 16}" stroke="${dashed ? '#94A3B8' : '#2563EB'}" stroke-width="${dashed ? 2 : 3}" ${dashed ? 'stroke-dasharray="4 6"' : ''}/>`;
+      const flight = leg && leg.flight;
+      const strokeColor = flight ? '#38bdf8' : (dashed ? '#94A3B8' : '#2563EB');
+      svg += `<line class="tp-diagram-line${dashed ? ' is-dashed' : ''}${flight ? ' is-flight' : ''}" x1="${cx}" y1="${cy + 16}" x2="${cx}" y2="${cy + rowH - 16}" stroke="${strokeColor}" stroke-width="${dashed ? 2 : 3}" ${dashed ? 'stroke-dasharray="4 6"' : ''}/>`;
       if (leg) {
         const txt = `${leg.icon || ''} ${leg.straightText ? `직선 ${leg.straightText}` : ''}${leg.travelText ? ` · ${leg.travelText}` : ''}`.trim();
         svg += `<text class="tp-diagram-sub" x="60" y="${cy + rowH - 22}" font-size="11" fill="#64748B">${esc(txt)}</text>`;
@@ -287,7 +289,14 @@ export function buildDayMapData(store, dayId, variantId, itinerary, selectedStop
       const leg = r.leg;
       const modeInfo = LEG_MODES[leg?.mode || 'car'] || LEG_MODES.car;
       const osrmOk = isRouteLeg(leg);
-      if (osrmOk) {
+      if (leg && leg.mode === 'flight') {
+        // v1.9.2: 항공 구간 — 대권 직선을 하늘색 점선으로 그린다 (도로 길찾기 없음)
+        lines.push({
+          points: [[psFull.lat, psFull.lng], [sFull.lat, sFull.lng]], solid: false, flight: true, color: '#38bdf8',
+          tooltip: `${modeInfo.icon} ${modeInfo.label} ${leg.durationMin != null ? formatDuration(leg.durationMin) : ''} · 직선 ${formatDistance(straightM)}`,
+        });
+        byPair.set(`${prev.number}-${r.number}`, { straightM, travelMin: leg.durationMin, solid: false, mode: 'flight', flight: true });
+      } else if (osrmOk) {
         const pts = [[psFull.lat, psFull.lng], ...leg.geometry, [sFull.lat, sFull.lng]];
         lines.push({
           points: pts, solid: true, color: '#2563EB',
@@ -332,7 +341,11 @@ export function buildAllDaysMapData(store, { selectedDayId = null, selectedStopI
       if (prev && Number.isFinite(prev.lat) && Number.isFinite(prev.lng)) {
         const leg = store.getLeg(prev.id, s.id);
         const osrmOk = isRouteLeg(leg);
-        if (osrmOk) {
+        if (leg && leg.mode === 'flight') {
+          // v1.9.2: 항공 구간 — 하늘색 점선(대권)
+          const smF = haversineMeters(prev.lat, prev.lng, s.lat, s.lng);
+          lines.push({ points: [[prev.lat, prev.lng], [s.lat, s.lng]], solid: false, flight: true, color: '#38bdf8', tooltip: `Day ${day.dayNum} · ✈️ 항공 ${leg.durationMin != null ? formatDuration(leg.durationMin) : ''} · 직선 ${formatDistance(smF)}` });
+        } else if (osrmOk) {
           lines.push({ points: [[prev.lat, prev.lng], ...leg.geometry, [s.lat, s.lng]], solid: true, color: '#2563EB', tooltip: `Day ${day.dayNum} · 예상 도로 경로(${(LEG_MODES[leg.mode || 'car'] || LEG_MODES.car).label})` });
         } else {
           const sm = haversineMeters(prev.lat, prev.lng, s.lat, s.lng);
@@ -353,6 +366,7 @@ export function timeLabelOf(min) {
 
 export function legTravelText(leg) {
   if (!leg || leg.durationMin == null) return '미확인';
+  if (leg.mode === 'flight') return formatDuration(leg.durationMin) + ' (항공)';
   if (leg.source === 'osrm-driving' && (leg.mode || 'car') !== 'car') return '미확인';
   if (leg.source === 'straight-walk' && (leg.mode || 'car') !== 'walk') return '미확인';
   if (leg.source === 'osrm-driving') return formatDuration(leg.durationMin) + ' (차량 경로)';

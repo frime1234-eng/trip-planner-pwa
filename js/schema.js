@@ -1,7 +1,7 @@
 // js/schema.js — 앱 전역 상수 · 스키마 버전 · 카테고리/모드 정의
 // (공유 여행 플래너 PWA · Phase 1 MVP · schemaVersion trip-planner-v1.1)
 
-export const APP_VERSION = '1.9.1';
+export const APP_VERSION = '1.9.2';
 export const SCHEMA_VERSION = 'trip-planner-v1.1';
 export const DB_NAME = 'trip_planner_v1';
 // v2: 다중 여행 스냅샷 저장소('trips') 추가 (기존 단일 여행 데이터는 자동 마이그레이션)
@@ -27,16 +27,18 @@ export const CATS = Object.freeze({
 export const CAT_ORDER = ['stay', 'spot', 'activity', 'food', 'move', 'etc'];
 
 // 이동수단 — 차량·도보·대중교통별로 경로 조회(Google 길찾기 → 폴백) 또는 직접 입력.
+// v1.9.2: 항공(flight) 추가 — 도로 길찾기 없이 지도에 하늘색 점선(대권)으로 그린다. 비행시간은 직접 입력.
 export const LEG_MODES = Object.freeze({
   car:     { label: '차량', icon: '🚗' },
   taxi:    { label: '택시·Grab', icon: '🚕' },
   walk:    { label: '도보', icon: '🚶' },
   shuttle: { label: '셔틀', icon: '🚐' },
   transit: { label: '대중교통', icon: '🚌' },
+  flight:  { label: '항공', icon: '✈️' },
 });
-// 이동수단 → 길찾기 조회 모드 (driving / walking / transit)
+// 이동수단 → 길찾기 조회 모드 (driving / walking / transit). 항공은 도로 길찾기를 조회하지 않는다(flight).
 export const LEG_TRAVEL_MODES = Object.freeze({
-  car: 'driving', taxi: 'driving', shuttle: 'driving', walk: 'walking', transit: 'transit',
+  car: 'driving', taxi: 'driving', shuttle: 'driving', walk: 'walking', transit: 'transit', flight: 'flight',
 });
 
 export const BOOKING_STATUS = [

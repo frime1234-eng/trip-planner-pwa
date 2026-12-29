@@ -31,6 +31,11 @@ const xesc = (s) => String(s == null ? '' : s)
 
 const clamp = (n, lo, hi) => Math.max(lo, Math.min(hi, n));
 
+/** v1.9.2: 항공 구간(flight) 여부 — 지도에 하늘색 점선으로 그려지고 도로 길찾기를 조회하지 않는 구간 */
+export function isFlightLeg(leg) {
+  return !!leg && leg.mode === 'flight';
+}
+
 // ---------- 진행률 · 이동 합계 ----------
 
 /**
@@ -78,7 +83,8 @@ export function travelTotals(rows = []) {
   let knownMinutes = false;
   for (let i = 1; i < list.length; i += 1) {
     const r = list[i] || {};
-    const road = r.leg && Number.isFinite(r.leg.roadDistanceM) ? Number(r.leg.roadDistanceM) : null;
+    // 항공 구간은 도로 거리(roadDistanceM) 없이 직선(대권) 거리로 합산된다
+    const road = r.leg && !isFlightLeg(r.leg) && Number.isFinite(r.leg.roadDistanceM) ? Number(r.leg.roadDistanceM) : null;
     if (road != null) { meters += road; knownMeters = true; }
     else if (Number.isFinite(r.straightM) && r.straightM > 0) { meters += r.straightM; knownMeters = true; }
     if (Number.isFinite(r.travelMin)) { minutes += Number(r.travelMin); knownMinutes = true; }

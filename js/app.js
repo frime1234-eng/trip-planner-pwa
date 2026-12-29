@@ -761,7 +761,13 @@ function renderTodayNextCard(m) {
   let departVal = '미확인';
   let departSub = '';
   let departCls = '';
-  if (m.depart && !m.depart.unknown && m.depart.departMin != null) {
+  if (m.depart && m.depart.flight && m.depart.departMin != null) {
+    // v1.9.2: 항공 도착 행 — 출발 시각은 앞 항공 일정의 출발 시각, 행의 시작 시각은 도착 시각
+    const dp = formatTimeWithDay(m.depart.departMin);
+    departVal = `${dp.text}${dp.suffix ? ` ${dp.suffix}` : ''}`;
+    departSub = `항공편 출발 시각 · 도착 ${formatTime(nr.plannedStartMin)}${nr.travelMin != null ? ` · 비행 ${formatDuration(nr.travelMin)}` : ''}`;
+    departCls = dp.dayOffset > 0 ? 'is-warn' : '';
+  } else if (m.depart && !m.depart.unknown && m.depart.departMin != null) {
     const dp = formatTimeWithDay(m.depart.departMin);
     departVal = `${dp.text}${dp.suffix ? ` ${dp.suffix}` : ''}`;
     if (m.depart.firstStop) departSub = `첫 장소 시작 시각 (${localAbbr})`;
@@ -811,7 +817,8 @@ function renderTodayNextCard(m) {
   }
 
   const dirTo = { lat: Number.isFinite(s.lat) ? s.lat : null, lng: Number.isFinite(s.lng) ? s.lng : null, address: s.address, title: s.title };
-  const dirUrl = MapApi.googleMapsDirectionsUrl(dirTo, null, traversalModeForLeg(nr.leg));
+  const isFlightRow = !!(nr.leg && nr.leg.mode === 'flight');
+  const dirUrl = isFlightRow ? '' : MapApi.googleMapsDirectionsUrl(dirTo, null, traversalModeForLeg(nr.leg));
   const copyTextVal = s.address || (Number.isFinite(s.lat) && Number.isFinite(s.lng) ? `${s.lat}, ${s.lng}` : s.title);
 
   return `
@@ -842,7 +849,7 @@ function renderTodayNextCard(m) {
       ${slackBanner}
       <div class="hn-actions">
         <button class="btn btn-primary" data-action="copy-address" data-id="${s.id}" data-text="${esc(copyTextVal)}">📋 주소 복사</button>
-        <a class="btn btn-blue" href="${esc(dirUrl)}" target="_blank" rel="noopener">🧭 길찾기 (Google Maps)</a>
+        ${isFlightRow || !dirUrl ? '' : `<a class="btn btn-blue" href="${esc(dirUrl)}" target="_blank" rel="noopener">🧭 길찾기 (Google Maps)</a>`}
         <button class="btn" data-action="open-stop" data-id="${s.id}">상세 보기</button>
         <button class="btn btn-ghost" data-action="go-day" data-day="${m.day.id}">이 날 일정 보기 →</button>
       </div>
@@ -1412,6 +1419,7 @@ function renderLegBlock(prevStop, curStop, row) {
   const leg = row.leg;
   const mode = leg?.mode || 'car';
   const modeInfo = LEG_MODES[mode] || LEG_MODES.car;
+  const isFlight = mode === 'flight';
   const travelMode = travelModeForLegMode(mode);
   const straightM = haversineMeters(prevStop.lat, prevStop.lng, curStop.lat, curStop.lng);
   const straightText = straightM == null ? '좌표 없음' : `직선 ${formatDistance(straightM)}`;
@@ -1419,7 +1427,10 @@ function renderLegBlock(prevStop, curStop, row) {
   const usable = legDurationUsable(leg, mode);
   const routeOk = usable && MapApi.isRouteLeg(leg);
   let travelBadge = '<span class="pill pill-muted">이동시간 미확인</span>';
-  if (routeOk) {
+  if (isFlight && leg && leg.durationMin != null && usable) {
+    // v1.9.2: 항공 구간 — 비행시간은 직접 입력값(대권 거리 기준)
+    travelBadge = `<span class="pill pill-flight">${modeInfo.icon} ${esc(modeInfo.label)} ${esc(formatDuration(leg.durationMin))} · 비행</span>`;
+  } else if (routeOk) {
     travelBadge = `<span class="pill pill-blue">${esc(modeInfo.label)} ${esc(formatDuration(leg.durationMin))} · 예상 경로${leg.roadDistanceM ? ` ${esc(formatDistance(leg.roadDistanceM))}` : ''}</span>`;
   } else if (leg && leg.durationMin != null && usable) {
     const srcLabel = leg.source === 'straight-walk' ? '직선 추정' : ((leg.source === 'google-directions' || leg.source === 'osrm-driving') ? '경로 조회' : '직접 입력');
@@ -1428,22 +1439,24 @@ function renderLegBlock(prevStop, curStop, row) {
 
   const from = prevStop.id;
   const to = curStop.id;
-  const routeLink = MapApi.googleMapsDirectionsUrl({ lat: curStop.lat, lng: curStop.lng, address: curStop.address, title: curStop.title }, { lat: prevStop.lat, lng: prevStop.lng }, travelMode);
+  const routeLink = isFlight ? '' : MapApi.googleMapsDirectionsUrl({ lat: curStop.lat, lng: curStop.lng, address: curStop.address, title: curStop.title }, { lat: prevStop.lat, lng: prevStop.lng }, travelMode);
   return `
     <div class="tl-leg">
-      <div class="tl-rail"><span class="tl-leg-marker">${modeInfo.icon}</span></div>
-      <div class="leg-card">
+      <div class="tl-rail"><span class="tl-leg-marker${isFlight ? ' is-flight' : ''}">${modeInfo.icon}</span></div>
+      <div class="leg-card${isFlight ? ' is-flight' : ''}">
         <span class="leg-main">${modeInfo.icon} ${esc(modeInfo.label)}</span>
         <span class="leg-dist">${esc(straightText)}</span>
         ${travelBadge}
         ${zero ? '<span class="leg-zero">0m · 같은 좌표 (재방문이면 유지, 중복이면 삭제 — 자동 삭제 안 함)</span>' : ''}
         <span class="leg-edit">
-          <select class="select select-sm" data-change="leg-mode" data-from="${from}" data-to="${to}" title="이동수단 (차량 / 도보 / 대중교통)">
+          <select class="select select-sm" data-change="leg-mode" data-from="${from}" data-to="${to}" title="이동수단 (차량 / 도보 / 대중교통 / 항공)">
             ${Object.entries(LEG_MODES).map(([k, v]) => `<option value="${k}"${k === mode ? ' selected' : ''}>${v.icon} ${v.label}</option>`).join('')}
           </select>
           <input class="input input-sm" type="number" min="0" max="1440" step="1" placeholder="분" data-change="leg-time" data-from="${from}" data-to="${to}" value="${leg && leg.durationMin != null && usable ? leg.durationMin : ''}" title="이동시간 직접 입력(분)">
-          <button class="btn btn-sm" data-action="leg-route" data-from="${from}" data-to="${to}" title="이동수단에 맞춤 경로 조회 (Google 길찾기 → 차량은 대체 경로, 도보는 직선 추정)">🛣 경로 조회</button>
-          <a class="btn btn-sm btn-ghost" href="${esc(routeLink)}" target="_blank" rel="noopener" title="Google Maps 길찾기 열기">🧭 길찾기</a>
+          ${isFlight
+    ? '<span class="leg-flight-note" title="항공 구간은 도로 길찾기를 조회하지 않아요 — 비행시간을 분 칸에 직접 입력">✈️ 비행시간 직접 입력</span>'
+    : `<button class="btn btn-sm" data-action="leg-route" data-from="${from}" data-to="${to}" title="이동수단에 맞춤 경로 조회 (Google 길찾기 → 차량은 대체 경로, 도보는 직선 추정)">🛣 경로 조회</button>
+          <a class="btn btn-sm btn-ghost" href="${esc(routeLink)}" target="_blank" rel="noopener" title="Google Maps 길찾기 열기">🧭 길찾기</a>`}
           ${leg && leg.durationMin != null ? `<button class="btn btn-sm btn-ghost" data-action="leg-clear" data-from="${from}" data-to="${to}" title="미확인으로 되돌리기">✕</button>` : ''}
         </span>
       </div>
@@ -1713,8 +1726,9 @@ function buildDayDiagramHtml(ctx) {
     const prev = rows[i - 1];
     const mode = LEG_MODES[r.leg?.mode || 'car'] || LEG_MODES.car;
     const osrm = MapApi.isRouteLeg(r.leg);
-    const travelText = r.travelUnknown ? '이동시간 미확인' : (r.travelMin === 0 ? '이동 없음' : `${formatDuration(r.travelMin)} ${osrm ? `${mode.label} 경로` : (r.leg?.source === 'straight-walk' ? '직선 추정' : '직접 입력')}`);
-    legs.push({ fromNumber: prev.number, toNumber: r.number, straightText: r.straightM != null ? formatDistance(r.straightM) : '', travelText, icon: mode.icon, solid: osrm });
+    const isFlight = r.leg?.mode === 'flight';
+    const travelText = r.travelUnknown ? '이동시간 미확인' : (r.travelMin === 0 ? '이동 없음' : `${formatDuration(r.travelMin)} ${isFlight ? '항공' : (osrm ? `${mode.label} 경로` : (r.leg?.source === 'straight-walk' ? '직선 추정' : '직접 입력'))}`);
+    legs.push({ fromNumber: prev.number, toNumber: r.number, straightText: r.straightM != null ? formatDistance(r.straightM) : '', travelText, icon: mode.icon, solid: osrm, flight: isFlight });
   }
   if (!stops.length) return '<div class="empty-state">이 날은 장소가 없어 순서도를 그릴 수 없어요.</div>';
   return MapApi.buildOrderDiagram({ stops, legs, title: `Day ${day.dayNum} 오프라인 순서도` });
@@ -1742,11 +1756,12 @@ function buildAllDiagramHtml() {
       });
       if (prevNum != null) {
         const osrm = MapApi.isRouteLeg(r.leg);
+        const isFlight = r.leg?.mode === 'flight';
         legs.push({
           fromNumber: prevNum, toNumber: `${day.dayNum}·${r.number}`,
           straightText: r.straightM != null ? formatDistance(r.straightM) : '',
-          travelText: r.travelUnknown ? '이동시간 미확인' : `${formatDuration(r.travelMin)} ${osrm ? '경로 조회' : (r.leg?.source === 'straight-walk' ? '직선 추정' : '직접 입력')}`,
-          icon: (LEG_MODES[r.leg?.mode || 'car'] || LEG_MODES.car).icon, solid: osrm,
+          travelText: r.travelUnknown ? '이동시간 미확인' : `${formatDuration(r.travelMin)} ${isFlight ? '항공' : (osrm ? '경로 조회' : (r.leg?.source === 'straight-walk' ? '직선 추정' : '직접 입력'))}`,
+          icon: (LEG_MODES[r.leg?.mode || 'car'] || LEG_MODES.car).icon, solid: osrm, flight: isFlight,
         });
       }
       prevNum = `${day.dayNum}·${r.number}`;
@@ -3071,12 +3086,12 @@ function renderShareView() {
       <div class="hint">Phase 1 현재: 항목별 revision은 기기 안에서만 관리 · 온라인 동기화 없음 · 변경 이력·Undo는 이 기기 기록입니다.</div>
     </div>
     <div class="panel">
-      <div class="panel-title">🔄 기본 일정 불러오기 (발리 1/20~25)</div>
-      <div class="panel-sub">최신 기본 일정은 NOL 발리 일정표(2027-01-20 ~ 01-25 · Day 1~6 · 26곳)입니다. <strong>「새 여행 만들기」는 지금 여행을 그대로 보존</strong>하고 새 여행으로 열어요. 「현재 여행을 교체」는 지금 데이터를 바꾸며, 교체 직후 ↶ 되돌리기 1단계로 되돌릴 수 있어요.</div>
-      ${seedOutdated ? `<div class="notice notice-warn mb-8">지금 여행은 이전 기본 일정으로 저장돼 있어요. <strong>🔄 최신 기본 일정(발리 1/20~25)으로 새 여행 만들기</strong>를 누르면 지금 여행(직접 수정한 내용 포함)은 그대로 두고 새 일정을 새 여행으로 열 수 있어요.</div>` : ''}
+      <div class="panel-title">🔄 기본 일정 불러오기 (발리 7일 1/20~26)</div>
+      <div class="panel-sub">최신 기본 일정은 발리 7일 일정(2027-01-20 ~ 01-26 · Day 1~7 · 41곳 · 항공 BX569/BX570 · 지도에 항공 점선)입니다. <strong>「새 여행 만들기」는 지금 여행을 그대로 보존</strong>하고 새 여행으로 열어요. 「현재 여행을 교체」는 지금 데이터를 바꾸며, 교체 직후 ↶ 되돌리기 1단계로 되돌릴 수 있어요.</div>
+      ${seedOutdated ? `<div class="notice notice-warn mb-8">지금 여행은 이전 기본 일정으로 저장돼 있어요. <strong>🔄 최신 기본 일정(발리 7일 1/20~26)으로 새 여행 만들기</strong>를 누르면 지금 여행(직접 수정한 내용 포함)은 그대로 두고 새 일정을 새 여행으로 열 수 있어요.</div>` : ''}
       <div class="flex gap-8 flex-wrap">
-        <button class="btn btn-primary" data-action="new-seed-trip">🔄 최신 기본 일정(발리 1/20~25)으로 새 여행 만들기</button>
-        <button class="btn" data-action="load-seed">현재 여행을 발리 일정(1/20~25)으로 교체</button>
+        <button class="btn btn-primary" data-action="new-seed-trip">🔄 최신 기본 일정(발리 7일 1/20~26)으로 새 여행 만들기</button>
+        <button class="btn" data-action="load-seed">현재 여행을 발리 일정(1/20~26)으로 교체</button>
         <button class="btn" data-action="load-demo">가상 데모 여행 불러오기 (합성)</button>
         <button class="btn" data-action="open-trips">✈️ 여행 전환·목록</button>
       </div>
@@ -4756,6 +4771,11 @@ const actions = {
     const existing = store.getLeg(fromId, toId);
     const mode = existing?.mode || 'car';
     const modeInfo = LEG_MODES[mode] || LEG_MODES.car;
+    // v1.9.2: 항공 구간은 도로 길찾기(Google Directions·OSRM)를 호출하지 않는다
+    if (mode === 'flight') {
+      toast('항공 구간은 경로를 조회하지 않아요 — 비행 시간을 분 칸에 직접 입력하세요.', 'warn', 4400);
+      return;
+    }
     const travelMode = travelModeForLegMode(mode);
     const fromPt = { lat: fromStop.lat, lng: fromStop.lng };
     const toPt = { lat: toStop.lat, lng: toStop.lng };
@@ -5102,15 +5122,15 @@ const actions = {
   },
   'load-seed': () => {
     openConfirm({
-      title: '발리 일정(1/20~25)으로 현재 여행 교체', confirmLabel: '교체', danger: true,
-      message: '현재 여행의 데이터를 NOL 발리 일정표(2027-01-20 ~ 01-25 · Day 1~6 · 26곳)로 교체합니다.\n지금 여행을 보존하려면 취소하고 「🔄 최신 기본 일정으로 새 여행 만들기」를 쓰세요. 되돌리기 1단계로 복구할 수 있어요.',
+      title: '발리 일정(7일 1/20~26)으로 현재 여행 교체', confirmLabel: '교체', danger: true,
+      message: '현재 여행의 데이터를 발리 7일 일정(2027-01-20 ~ 01-26 · Day 1~7 · 41곳 · 항공 BX569/BX570)으로 교체합니다.\n지금 여행을 보존하려면 취소하고 「🔄 최신 기본 일정으로 새 여행 만들기」를 쓰세요. 되돌리기 1단계로 복구할 수 있어요.',
       onConfirm: async () => { const r = await store.importDoc(buildBaliSeed(), { label: '발리 일정 불러오기' }); ui.dayId = null; ui.variantView = {}; ui.sheet = null; toast(r.ok ? '발리 일정을 불러왔어요.' : r.errors.join(' / '), r.ok ? 'ok' : 'danger'); },
     });
   },
   'new-seed-trip': () => {
     openConfirm({
       title: '최신 기본 일정으로 새 여행 만들기', confirmLabel: '새 여행 만들기',
-      message: '지금 여행은 그대로 보존되고, NOL 발리 일정표(2027-01-20 ~ 01-25 · Day 1~6 · 26곳) 최신 기본 일정을 새 여행으로 추가해 엽니다.\n기존 여행은 상단 여행 이름 칩 → 여행 목록에서 언제든다시 전환할 수 있어요.',
+      message: '지금 여행은 그대로 보존되고, 발리 7일 일정(2027-01-20 ~ 01-26 · Day 1~7 · 41곳 · 항공 BX569/BX570) 최신 기본 일정을 새 여행으로 추가해 엽니다.\n기존 여행은 상단 여행 이름 칩 → 여행 목록에서 언제든 다시 전환할 수 있어요.',
       onConfirm: async () => {
         await store.createTripFromSeed(buildBaliSeed(), { label: '최신 기본 일정으로 새 여행 만들기' });
         ui.dayId = null; ui.variantView = {}; ui.sheet = null; ui.selectedStopId = null;
